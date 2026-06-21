@@ -1,0 +1,16 @@
+.git
+.github
+.turbo
+**/.next
+**/.next-dev
+**/dist
+**/node_modules
+node_modules
+coverage
+docs/*.png
+*.log
+.DS_Store
+.env
+**/.env
+**/.env.local
+**/.env.*.local

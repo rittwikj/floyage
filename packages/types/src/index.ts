@@ -121,6 +121,7 @@ export interface RecoveryInput {
   bookingId: string
   userId: string
   autoRecover: boolean
+  runId?: string
 }
 
 export interface StepUpdate {

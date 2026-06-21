@@ -14,7 +14,11 @@
     "db:push": "cd packages/db && npx prisma db push",
     "db:generate": "cd packages/db && npx prisma generate",
     "db:studio": "cd packages/db && npx prisma studio",
-    "smoke-test": "cd apps/api && npx tsx src/lib/smoke-test.ts"
+    "smoke-test": "cd apps/api && npx tsx src/lib/smoke-test.ts",
+    "kind:build": "scripts/kind/build-images.sh",
+    "kind:deploy": "scripts/kind/deploy.sh",
+    "kind:smoke": "scripts/kind/smoke-test.sh",
+    "kind:delete": "kind delete cluster --name floyage"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

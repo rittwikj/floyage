@@ -219,7 +219,7 @@ const dashboardRoutes: FastifyPluginAsync = async (app) => {
           arrAirport: 'LHR',
           depTime: new Date(Date.now() + 24 * 3600 * 1000), // departing tomorrow
           arrTime: new Date(Date.now() + 32 * 3600 * 1000),
-          status: 'disrupted',
+          status: 'confirmed',
           passengerCount: 2,
           cabinClass: 'business',
         }

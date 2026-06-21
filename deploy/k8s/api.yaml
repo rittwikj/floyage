@@ -1,0 +1,74 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: floyage-api
+  namespace: floyage
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: floyage-api
+  template:
+    metadata:
+      labels:
+        app: floyage-api
+    spec:
+      initContainers:
+        - name: migrate-database
+          image: floyage-api:kind
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - until npx prisma db push --schema packages/db/prisma/schema.prisma --skip-generate; do echo 'waiting for database'; sleep 3; done
+          envFrom:
+            - secretRef:
+                name: floyage-app-secrets
+      containers:
+        - name: api
+          image: floyage-api:kind
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PORT
+              value: "3001"
+          envFrom:
+            - configMapRef:
+                name: floyage-config
+            - secretRef:
+                name: floyage-app-secrets
+          ports:
+            - name: http
+              containerPort: 3001
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: floyage-api
+  namespace: floyage
+spec:
+  type: NodePort
+  selector:
+    app: floyage-api
+  ports:
+    - name: http
+      port: 3001
+      targetPort: http
+      nodePort: 30081

@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: floyage-web
+  namespace: floyage
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: floyage-web
+  template:
+    metadata:
+      labels:
+        app: floyage-web
+    spec:
+      containers:
+        - name: web
+          image: floyage-web:kind
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PORT
+              value: "3000"
+            - name: HOSTNAME
+              value: 0.0.0.0
+          envFrom:
+            - secretRef:
+                name: floyage-app-secrets
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            httpGet:
+              path: /agent
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /agent
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: floyage-web
+  namespace: floyage
+spec:
+  type: NodePort
+  selector:
+    app: floyage-web
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http
+      nodePort: 30080

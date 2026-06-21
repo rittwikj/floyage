@@ -1,0 +1,62 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: floyage-temporal
+  namespace: floyage
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: floyage-temporal
+  template:
+    metadata:
+      labels:
+        app: floyage-temporal
+    spec:
+      containers:
+        - name: temporal
+          image: temporalio/auto-setup:1.23.0
+          env:
+            - name: DB
+              value: postgres12
+            - name: DB_PORT
+              value: "5432"
+            - name: POSTGRES_USER
+              value: postgres
+            - name: POSTGRES_PWD
+              value: password
+            - name: POSTGRES_SEEDS
+              value: floyage-postgres
+          ports:
+            - name: grpc
+              containerPort: 7233
+          readinessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 60
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: floyage-temporal
+  namespace: floyage
+spec:
+  selector:
+    app: floyage-temporal
+  ports:
+    - name: grpc
+      port: 7233
+      targetPort: grpc

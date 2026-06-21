@@ -1,8 +1,10 @@
 'use client'
 
-import { useUser } from '@clerk/nextjs'
+import { ClerkProvider, UserButton, useUser } from '@clerk/nextjs'
 import { useRouter } from 'next/navigation'
 import { useEffect, useState } from 'react'
+
+const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001'
 
 type RecoveryStep = {
   type: string
@@ -56,7 +58,7 @@ type Stats = {
   avgRecoveryTime: string
 }
 
-export default function DashboardPage() {
+function DashboardContent() {
   const { isSignedIn, isLoaded, user } = useUser()
   const router = useRouter()
 
@@ -132,15 +134,15 @@ export default function DashboardPage() {
     try {
       const clerkId = user?.id || 'mock-clerk-id'
       
-      const statsRes = await fetch(`http://localhost:3001/api/dashboard/stats?clerkId=${clerkId}`)
+      const statsRes = await fetch(`${API_URL}/api/dashboard/stats?clerkId=${clerkId}`)
       const statsData = await statsRes.json()
       setStats(statsData)
 
-      const recRes = await fetch(`http://localhost:3001/api/dashboard/recoveries?clerkId=${clerkId}`)
+      const recRes = await fetch(`${API_URL}/api/dashboard/recoveries?clerkId=${clerkId}`)
       const recData = await recRes.json()
       setRecoveries(recData)
 
-      const claimRes = await fetch(`http://localhost:3001/api/dashboard/claims?clerkId=${clerkId}`)
+      const claimRes = await fetch(`${API_URL}/api/dashboard/claims?clerkId=${clerkId}`)
       const claimData = await claimRes.json()
       setClaims(claimData)
     } catch (err) {
@@ -159,7 +161,7 @@ export default function DashboardPage() {
     setNlpLoading(true)
     setNlpResult(null)
     try {
-      const res = await fetch('http://localhost:3001/api/nlp-search', {
+      const res = await fetch(`${API_URL}/api/nlp-search`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: nlpQuery }),
@@ -177,13 +179,13 @@ export default function DashboardPage() {
     e.preventDefault()
     setSimStatus('Simulating...')
     try {
-      await fetch('http://localhost:3001/api/dashboard/seed', {
+      await fetch(`${API_URL}/api/dashboard/seed`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ clerkId: user?.id || 'mock-clerk-id' }),
       })
 
-      const res = await fetch('http://localhost:3001/webhooks/flightaware', {
+      const res = await fetch(`${API_URL}/webhooks/flightaware`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -208,7 +210,7 @@ export default function DashboardPage() {
   const handleResetDb = async () => {
     setSimStatus('Resetting...')
     try {
-      const res = await fetch('http://localhost:3001/api/dashboard/seed', {
+      const res = await fetch(`${API_URL}/api/dashboard/seed`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ clerkId: user?.id || 'mock-clerk-id' }),
@@ -849,5 +851,14 @@ export default function DashboardPage() {
 
       </section>
     </main>
+  )
+}
+
+export default function DashboardPage() {
+  return (
+    <ClerkProvider>
+      <div className="fixed right-4 top-4 z-50"><UserButton afterSignOutUrl="/" /></div>
+      <DashboardContent />
+    </ClerkProvider>
   )
 }

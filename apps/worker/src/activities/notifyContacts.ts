@@ -6,14 +6,14 @@ export async function notifyContacts(input: RecoveryInput): Promise<{ status: st
   console.log('[notifyContacts] starting', { disruptionId: input.disruptionId })
 
   await db.recoveryStep.updateMany({
-    where: { runId: input.disruptionId, type: 'notify_contacts' },
+    where: { runId: input.runId ?? input.disruptionId, type: 'notify_contacts' },
     data: { status: 'running', startedAt: new Date() },
   })
 
   // TODO: implement — Twilio SMS + WhatsApp
 
   await db.recoveryStep.updateMany({
-    where: { runId: input.disruptionId, type: 'notify_contacts' },
+    where: { runId: input.runId ?? input.disruptionId, type: 'notify_contacts' },
     data: { status: 'success', completedAt: new Date(),
             result: { note: 'stub' } },
   })
