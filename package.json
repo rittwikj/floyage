@@ -1,0 +1,29 @@
+{
+  "name": "floyage",
+  "private": true,
+  "packageManager": "npm@9.9.2",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "turbo dev",
+    "build": "turbo build",
+    "test": "turbo test",
+    "lint": "turbo lint",
+    "db:push": "cd packages/db && npx prisma db push",
+    "db:generate": "cd packages/db && npx prisma generate",
+    "db:studio": "cd packages/db && npx prisma studio",
+    "smoke-test": "cd apps/api && npx tsx src/lib/smoke-test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "eslint": "^8.57.0",
+    "prettier": "^3.2.0",
+    "turbo": "^2.0.0",
+    "typescript": "^5.4.0"
+  },
+  "dependencies": {
+    "@clerk/nextjs": "^7.4.3"
+  }
+}

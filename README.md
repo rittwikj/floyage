@@ -1,0 +1,164 @@
+# Floyage
+
+Trip disruption recovery platform. Detects flight cancellations and automatically handles rebooking, hotel/car updates, contact notifications, EU261 claims, and card insurance claims.
+
+## Architecture
+
+```
+floyage/
+├── apps/
+│   ├── web/        Next.js 14 frontend          localhost:3000
+│   ├── api/        Fastify REST API              localhost:3001
+│   └── worker/     Temporal workflow worker
+└── packages/
+    ├── db/         Prisma schema + PostgreSQL client
+    ├── types/      Shared TypeScript types
+    └── eu261/      EU261 eligibility engine (core IP moat)
+```
+
+## Quick start
+
+### Prerequisites
+- Node.js 20+ (`node --version`)
+- Docker Desktop
+
+### 1. Clone and install
+
+```bash
+git clone https://github.com/YOUR_USERNAME/floyage.git
+cd floyage
+npm install
+```
+
+### 2. Copy environment files and add your API keys
+
+```bash
+cp apps/api/.env.example     apps/api/.env
+cp apps/worker/.env.example  apps/worker/.env
+cp apps/web/.env.example     apps/web/.env.local
+cp packages/db/.env.example  packages/db/.env
+```
+
+Edit each `.env` file and fill in your API keys (see API Keys section below).
+
+### 3. Start local services (Postgres + Temporal)
+
+```bash
+docker compose up -d
+```
+
+### 4. Push database schema
+
+```bash
+npm run db:push
+```
+
+### 5. Start everything
+
+```bash
+npm run dev
+```
+
+| Service | URL |
+|---------|-----|
+| Frontend | http://localhost:3000 |
+| API | http://localhost:3001/health |
+| Temporal UI | http://localhost:8080 |
+| Prisma Studio | `npm run db:studio` → http://localhost:5555 |
+
+### 6. Verify all services are connected
+
+```bash
+npm run smoke-test
+```
+
+You should see ✅ for each service. Fix any ❌ before building further.
+
+---
+
+## API Keys required
+
+Sign up for each (all have free tiers):
+
+| Service | URL | Env var | Free tier |
+|---------|-----|---------|-----------|
+| Clerk | https://clerk.com | `CLERK_SECRET_KEY` | ✅ 10K MAU |
+| FlightAware | https://flightaware.com/aeroapi | `FLIGHTAWARE_API_KEY` | ✅ Sandbox |
+| Duffel | https://app.duffel.com | `DUFFEL_API_KEY` | ✅ Dev sandbox |
+| Anthropic | https://console.anthropic.com | `ANTHROPIC_API_KEY` | ✅ Pay per use |
+| Google Maps | https://console.cloud.google.com | `GOOGLE_MAPS_KEY` | ✅ $200 credit/mo |
+| Twilio | https://twilio.com/console | `TWILIO_SID` + `TWILIO_TOKEN` | ✅ Trial |
+| Stripe | https://dashboard.stripe.com | `STRIPE_SECRET_KEY` | ✅ Test mode |
+| Pusher | https://pusher.com | `PUSHER_APP_ID` etc. | ✅ Free tier |
+| SendGrid | https://app.sendgrid.com | `SENDGRID_API_KEY` | ✅ 100/day |
+
+---
+
+## Tech stack
+
+| Layer | Technology |
+|-------|-----------|
+| Frontend | Next.js 14, Tailwind CSS, Clerk auth, Zustand |
+| API | Fastify, TypeScript, Zod validation |
+| Worker | Temporal.io (durable workflows) |
+| Database | PostgreSQL via Prisma ORM |
+| Real-time | Pusher WebSockets |
+| Monorepo | Turborepo |
+
+---
+
+## Development workflow
+
+```bash
+# Create a feature branch
+git checkout -b feat/flightaware-webhook
+
+# Make changes, then commit
+git add .
+git commit -m "feat: add FlightAware webhook handler"
+git push origin feat/flightaware-webhook
+
+# Open a PR on GitHub → merge to main
+```
+
+### What to build next (in order)
+
+1. `apps/api/src/routes/webhooks/flightaware.ts` — already scaffolded, needs Temporal client wired
+2. `apps/worker/src/activities/rebookFlight.ts` — replace stub with real Duffel API call
+3. `apps/worker/src/activities/notifyContacts.ts` — replace stub with Twilio SMS
+4. `apps/worker/src/activities/fileEU261.ts` — use the `@floyage/eu261` package
+5. `apps/web/src/app/recovery/page.tsx` — connect to real API + Pusher real-time
+
+---
+
+## Project structure detail
+
+```
+apps/api/src/
+├── index.ts                    API server entry point
+├── routes/
+│   ├── webhooks/
+│   │   └── flightaware.ts      FlightAware IROP webhook handler ← START HERE
+│   ├── nlp.ts                  NLP search (Claude API)
+│   └── billing.ts              Stripe subscriptions + BIN detection
+├── temporal/
+│   └── client.ts               Temporal workflow trigger
+└── lib/
+    └── smoke-test.ts           Service connectivity check
+
+apps/worker/src/
+├── workflows/
+│   └── recovery.ts             6-step recovery orchestration (Temporal)
+└── activities/
+    ├── rebookFlight.ts         ← Implement with Duffel
+    ├── updateCarRental.ts      ← Implement with Trawex
+    ├── notifyHotel.ts          ← Implement with Amadeus
+    ├── notifyContacts.ts       ← Implement with Twilio
+    ├── fileEU261.ts            ← Use @floyage/eu261 package
+    └── fileCardClaim.ts        ← Use BIN database
+
+packages/eu261/src/
+├── index.ts                    EU261/UK261 eligibility assessment
+├── airports.ts                 EU/UK airport + carrier codes
+└── distance.ts                 Haversine distance calculation
+```

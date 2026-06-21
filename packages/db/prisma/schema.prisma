@@ -1,0 +1,206 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ── Users ──────────────────────────────────────────────────────
+model User {
+  id        String   @id @default(cuid())
+  clerkId   String   @unique
+  email     String   @unique
+  name      String
+  phone     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  preferences  UserPreferences?
+  bookings     Booking[]
+  contacts     Contact[]
+  claims       Claim[]
+  recoveryRuns RecoveryRun[]
+  subscription Subscription?
+  cards        UserCard[]
+
+  @@map("users")
+}
+
+model UserPreferences {
+  id                 String   @id @default(cuid())
+  userId             String   @unique
+  seatPreference     String?
+  homeAirport        String?
+  cabinClass         String   @default("economy")
+  autoRecoverEnabled Boolean  @default(true)
+  autoFileEU261      Boolean  @default(true)
+  autoFileCardClaim  Boolean  @default(true)
+  ktn                String?
+  deltaSkymilesNum   String?
+  unitedMpNum        String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_preferences")
+}
+
+model Contact {
+  id           String  @id @default(cuid())
+  userId       String
+  name         String
+  phone        String
+  email        String?
+  relationship String
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("contacts")
+}
+
+model Subscription {
+  id                String    @id @default(cuid())
+  userId            String    @unique
+  stripeCustomerId  String    @unique
+  stripePriceId     String
+  plan              String
+  status            String
+  currentPeriodEnd  DateTime
+  cancelAtPeriodEnd Boolean   @default(false)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("subscriptions")
+}
+
+model UserCard {
+  id       String  @id @default(cuid())
+  userId   String
+  bin      String
+  cardName String?
+  last4    String?
+  network  String?
+  isActive Boolean @default(true)
+
+  user     User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  benefits BinBenefit? @relation(fields: [bin], references: [binPrefix])
+
+  @@map("user_cards")
+}
+
+model BinBenefit {
+  binPrefix          String  @id
+  cardName           String
+  issuer             String
+  network            String
+  tripDelayDailyUsd  Int     @default(0)
+  tripCancelMaxUsd   Int     @default(0)
+  baggageDelayUsd    Int     @default(0)
+  baggageDelayHours  Int     @default(0)
+  tripDelayHours     Int     @default(6)
+  autoFileEligible   Boolean @default(false)
+
+  cards UserCard[]
+
+  @@map("bin_benefits")
+}
+
+// ── Bookings ───────────────────────────────────────────────────
+model Booking {
+  id             String   @id @default(cuid())
+  userId         String
+  pnr            String
+  airline        String
+  flightNum      String
+  depAirport     String
+  arrAirport     String
+  depTime        DateTime
+  arrTime        DateTime
+  status         String   @default("confirmed")
+  passengerCount Int      @default(1)
+  cabinClass     String   @default("economy")
+  source         String   @default("manual")
+  rawGdsData     Json?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  disruptions Disruption[]
+  claims      Claim[]
+
+  @@index([flightNum, depTime])
+  @@index([userId])
+  @@map("bookings")
+}
+
+// ── Disruptions ────────────────────────────────────────────────
+model Disruption {
+  id           String    @id @default(cuid())
+  bookingId    String
+  type         String
+  detectedAt   DateTime  @default(now())
+  reason       String?
+  delayMinutes Int?
+  resolvedAt   DateTime?
+
+  booking      Booking       @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  recoveryRuns RecoveryRun[]
+
+  @@map("disruptions")
+}
+
+// ── Recovery runs ──────────────────────────────────────────────
+model RecoveryRun {
+  id                  String    @id @default(cuid())
+  disruptionId        String
+  userId              String
+  status              String    @default("pending")
+  startedAt           DateTime  @default(now())
+  completedAt         DateTime?
+  valueRecoveredCents Int       @default(0)
+  temporalWorkflowId  String?   @unique
+
+  disruption Disruption    @relation(fields: [disruptionId], references: [id], onDelete: Cascade)
+  user       User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  steps      RecoveryStep[]
+
+  @@map("recovery_runs")
+}
+
+model RecoveryStep {
+  id          String    @id @default(cuid())
+  runId       String
+  type        String
+  status      String    @default("pending")
+  startedAt   DateTime?
+  completedAt DateTime?
+  result      Json?
+  errorMsg    String?
+
+  run RecoveryRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@map("recovery_steps")
+}
+
+// ── Claims ─────────────────────────────────────────────────────
+model Claim {
+  id          String    @id @default(cuid())
+  userId      String
+  bookingId   String
+  type        String
+  amountCents Int
+  currency    String    @default("EUR")
+  status      String    @default("pending")
+  providerRef String?
+  notes       String?
+  filedAt     DateTime?
+  paidAt      DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@map("claims")
+}
