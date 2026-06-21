@@ -298,3 +298,24 @@ As a Principal Software Engineer, I suggest the following refinements to scale t
   - Add **Redis** as a caching layer for active passenger flights.
   - Scale database storage using **Google Cloud Spanner** or **CockroachDB**. Spanner provides globally distributed consistency (vital for ticketing operations) and scales horizontally to millions of transactions per second.
   - Archive completed recovery runs and claim logs to a cold-storage document store (Bigtable / Firestore) once they are older than 90 days.
+# Agent runtime
+
+The Temporal recovery workflow hosts a bounded observe-decide-act loop. Domain context is loaded through an activity, planning remains pure and replay-safe, and every selected tool is executed through a retryable activity. The shared `@floyage/agent` package owns the planner contract, working-memory schema, tool names, trace events, duplicate-side-effect guard, and turn budget.
+
+```text
+FlightAware event -> RecoveryRun -> Temporal workflow
+                                      |
+                                      v
+                              load live context
+                                      |
+                          +-----------v-----------+
+                          | observe -> decide     |
+                          |    ^          |       |
+                          |    |          v       |
+                          | tool result <- act    |
+                          +-----------+-----------+
+                                      |
+                         complete / approval / partial
+```
+
+The API demo uses the same loop and planner with sandbox tool adapters, which makes the architecture testable without external booking, messaging, or claims credentials.

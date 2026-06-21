@@ -6,14 +6,14 @@ export async function notifyHotel(input: RecoveryInput): Promise<{ status: strin
   console.log('[notifyHotel] starting', { disruptionId: input.disruptionId })
 
   await db.recoveryStep.updateMany({
-    where: { runId: input.disruptionId, type: 'notify_hotel' },
+    where: { runId: input.runId ?? input.disruptionId, type: 'notify_hotel' },
     data: { status: 'running', startedAt: new Date() },
   })
 
   // TODO: implement — Hotel PMS direct or Amadeus
 
   await db.recoveryStep.updateMany({
-    where: { runId: input.disruptionId, type: 'notify_hotel' },
+    where: { runId: input.runId ?? input.disruptionId, type: 'notify_hotel' },
     data: { status: 'success', completedAt: new Date(),
             result: { note: 'stub' } },
   })

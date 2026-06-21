@@ -1,6 +1,6 @@
 'use client'
 
-import { useUser } from '@clerk/nextjs'
+import { ClerkProvider, UserButton, useUser } from '@clerk/nextjs'
 import { useRouter } from 'next/navigation'
 import { useEffect, useState } from 'react'
 
@@ -56,7 +56,7 @@ type Stats = {
   avgRecoveryTime: string
 }
 
-export default function DashboardPage() {
+function DashboardContent() {
   const { isSignedIn, isLoaded, user } = useUser()
   const router = useRouter()
 
@@ -849,5 +849,14 @@ export default function DashboardPage() {
 
       </section>
     </main>
+  )
+}
+
+export default function DashboardPage() {
+  return (
+    <ClerkProvider>
+      <div className="fixed right-4 top-4 z-50"><UserButton afterSignOutUrl="/" /></div>
+      <DashboardContent />
+    </ClerkProvider>
   )
 }

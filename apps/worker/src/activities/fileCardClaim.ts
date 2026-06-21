@@ -6,14 +6,14 @@ export async function fileCardClaim(input: RecoveryInput): Promise<{ status: str
   console.log('[fileCardClaim] starting', { disruptionId: input.disruptionId })
 
   await db.recoveryStep.updateMany({
-    where: { runId: input.disruptionId, type: 'file_card_claim' },
+    where: { runId: input.runId ?? input.disruptionId, type: 'file_card_claim' },
     data: { status: 'running', startedAt: new Date() },
   })
 
   // TODO: implement — Stripe BIN + BIN DB → issuer API (Phase 2)
 
   await db.recoveryStep.updateMany({
-    where: { runId: input.disruptionId, type: 'file_card_claim' },
+    where: { runId: input.runId ?? input.disruptionId, type: 'file_card_claim' },
     data: { status: 'success', completedAt: new Date(),
             result: { note: 'stub' } },
   })

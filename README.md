@@ -11,6 +11,7 @@ floyage/
 │   ├── api/        Fastify REST API              localhost:3001
 │   └── worker/     Temporal workflow worker
 └── packages/
+    ├── agent/      Shared planner, tool contracts, memory + guardrails
     ├── db/         Prisma schema + PostgreSQL client
     ├── types/      Shared TypeScript types
     └── eu261/      EU261 eligibility engine (core IP moat)
@@ -64,6 +65,7 @@ npm run dev
 | Frontend | http://localhost:3000 |
 | API | http://localhost:3001/health |
 | Temporal UI | http://localhost:8080 |
+| Agent console | http://localhost:3000/agent |
 | Prisma Studio | `npm run db:studio` → http://localhost:5555 |
 
 ### 6. Verify all services are connected
@@ -104,6 +106,25 @@ Sign up for each (all have free tiers):
 | Database | PostgreSQL via Prisma ORM |
 | Real-time | Pusher WebSockets |
 | Monorepo | Turborepo |
+
+## Agentic recovery architecture
+
+Recovery is implemented as a durable observe-decide-act loop rather than a fixed step sequence:
+
+1. The planner reads the disruption, itinerary, traveler permissions, and prior tool observations.
+2. It selects exactly one next tool and records the reason.
+3. Temporal executes that tool as a retryable activity and persists its observation in workflow history and `RecoveryStep`.
+4. The planner replans from the new state until the goal is complete, approval is required, or the 14-turn safety budget is exhausted.
+
+The local `PolicyRecoveryPlanner` is deterministic and works without a paid model key. `RecoveryPlanner` is an interface, so a model-backed planner can be added without changing the durable workflow or tool layer. Side effects are permission-gated, repeated tool calls are blocked, and claim filing depends on an eligibility observation.
+
+Run the live, key-free scenario at `/agent`, or call it directly:
+
+```bash
+curl -X POST http://localhost:3001/api/agent/demo \
+  -H 'content-type: application/json' \
+  -d '{"autoRecover":true}'
+```
 
 ---
 

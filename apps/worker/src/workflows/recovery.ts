@@ -1,50 +1,26 @@
 import { proxyActivities, log } from '@temporalio/workflow'
+import { runRecoveryAgent, type AgentState, type RecoveryToolName } from '@floyage/agent'
 import type { RecoveryInput } from '@floyage/types'
 import type * as activities from '../activities'
 
-const {
-  rebookFlight,
-  updateCarRental,
-  notifyHotel,
-  notifyContacts,
-  fileEU261,
-  fileCardClaim,
-} = proxyActivities<typeof activities>({
+const { loadRecoveryAgentContext, executeRecoveryAgentTool, completeRecoveryAgentRun } = proxyActivities<typeof activities>({
   startToCloseTimeout: '5 minutes',
-  retry: {
-    maximumAttempts: 3,
-    initialInterval: '10 seconds',
-    backoffCoefficient: 2,
-    maximumInterval: '60 seconds',
-  },
+  retry: { maximumAttempts: 3, initialInterval: '5 seconds', backoffCoefficient: 2, maximumInterval: '30 seconds' },
 })
 
+/** Durable agent loop: Temporal persists every decision and observation in history. */
 export async function recoveryWorkflow(input: RecoveryInput): Promise<void> {
-  log.info('Recovery workflow started', { disruptionId: input.disruptionId })
+  const context = await loadRecoveryAgentContext(input)
+  log.info('Recovery agent started', { disruptionId: input.disruptionId, goal: `${context.origin}-${context.destination}` })
 
-  // ── Step 1: Rebook flight (sequential — all other steps depend on this)
-  const rebookResult = await rebookFlight(input)
-  log.info('Flight rebooked', { result: rebookResult })
-
-  // ── Steps 2–4: Run in parallel (independent of each other)
-  const parallelResults = await Promise.allSettled([
-    updateCarRental(input),
-    notifyHotel(input),
-    notifyContacts(input),
-  ])
-
-  parallelResults.forEach((r, i) => {
-    const stepName = ['updateCarRental', 'notifyHotel', 'notifyContacts'][i]
-    if (r.status === 'rejected') {
-      log.warn(`${stepName} failed — continuing recovery`, { reason: r.reason })
-    }
+  const result = await runRecoveryAgent({
+    context,
+    maxTurns: 14,
+    execute: (tool: RecoveryToolName, _toolInput: Record<string, unknown>, state: Readonly<AgentState>) =>
+      executeRecoveryAgentTool({ tool, input, state: state as AgentState }),
+    onEvent: (event) => log.info(`agent.${event.kind}`, { turn: event.turn, tool: event.tool, message: event.message }),
   })
 
-  // ── Steps 5–6: File claims (need confirmed rebook details)
-  await Promise.allSettled([
-    fileEU261(input),
-    fileCardClaim(input),
-  ])
-
-  log.info('Recovery workflow completed', { disruptionId: input.disruptionId })
+  await completeRecoveryAgentRun(input, result)
+  log.info('Recovery agent finished', { disruptionId: input.disruptionId, status: result.status, turns: result.turns })
 }

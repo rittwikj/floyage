@@ -16,7 +16,11 @@ async function main() {
 
   // ── Plugins ────────────────────────────────────────────────────
   await app.register(cors, {
-    origin: [process.env.WEB_URL ?? 'http://localhost:3000'],
+    origin: Array.from(new Set([
+      process.env.WEB_URL ?? 'http://localhost:3000',
+      'http://localhost:3000',
+      'http://localhost:3002',
+    ])),
     credentials: true,
   })
   await app.register(helmet)
@@ -34,6 +38,7 @@ async function main() {
   await app.register(import('./routes/webhooks/flightaware'), { prefix: '/webhooks' })
   await app.register(import('./routes/nlp'),                  { prefix: '/api' })
   await app.register(import('./routes/dashboard'),            { prefix: '/api' })
+  await app.register(import('./routes/agent'),                { prefix: '/api' })
   // await app.register(import('./routes/recovery'),             { prefix: '/api' })
   // await app.register(import('./routes/claims'),               { prefix: '/api' })
   await app.register(import('./routes/billing'),              { prefix: '/api' })

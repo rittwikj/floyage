@@ -8,7 +8,7 @@ export async function rebookFlight(input: RecoveryInput): Promise<{ status: stri
 
   // Update step status in DB
   await db.recoveryStep.updateMany({
-    where: { runId: input.disruptionId, type: 'rebook_flight' },
+    where: { runId: input.runId ?? input.disruptionId, type: 'rebook_flight' },
     data: { status: 'running', startedAt: new Date() },
   })
 
@@ -20,7 +20,7 @@ export async function rebookFlight(input: RecoveryInput): Promise<{ status: stri
 
   // Mark step complete
   await db.recoveryStep.updateMany({
-    where: { runId: input.disruptionId, type: 'rebook_flight' },
+    where: { runId: input.runId ?? input.disruptionId, type: 'rebook_flight' },
     data: { status: 'success', completedAt: new Date(),
             result: { note: 'stub — implement with Duffel' } },
   })

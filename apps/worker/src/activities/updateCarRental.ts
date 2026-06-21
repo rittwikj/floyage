@@ -6,14 +6,14 @@ export async function updateCarRental(input: RecoveryInput): Promise<{ status: s
   console.log('[updateCarRental] starting', { disruptionId: input.disruptionId })
 
   await db.recoveryStep.updateMany({
-    where: { runId: input.disruptionId, type: 'update_car_rental' },
+    where: { runId: input.runId ?? input.disruptionId, type: 'update_car_rental' },
     data: { status: 'running', startedAt: new Date() },
   })
 
   // TODO: implement — Trawex / Amadeus Car API
 
   await db.recoveryStep.updateMany({
-    where: { runId: input.disruptionId, type: 'update_car_rental' },
+    where: { runId: input.runId ?? input.disruptionId, type: 'update_car_rental' },
     data: { status: 'success', completedAt: new Date(),
             result: { note: 'stub' } },
   })

@@ -56,13 +56,24 @@ const flightawareWebhook: FastifyPluginAsync = async (app) => {
           data: { status: 'disrupted' },
         })
 
+        const run = await db.recoveryRun.create({
+          data: {
+            disruptionId: disruption.id,
+            userId: booking.userId,
+            status: 'running',
+          },
+        })
+
         // Start Temporal recovery workflow
         const workflowId = await triggerRecovery({
           disruptionId: disruption.id,
           bookingId: booking.id,
           userId: booking.userId,
           autoRecover: booking.user.preferences?.autoRecoverEnabled ?? true,
+          runId: run.id,
         })
+
+        await db.recoveryRun.update({ where: { id: run.id }, data: { temporalWorkflowId: workflowId } })
 
         return { bookingId: booking.id, disruptionId: disruption.id, workflowId }
       })

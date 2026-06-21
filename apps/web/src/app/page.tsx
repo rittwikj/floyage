@@ -9,8 +9,14 @@ export default function HomePage() {
       </p>
       <div className="flex gap-4">
         <Link
-          href="/sign-up"
+          href="/agent"
           className="bg-[#E8611A] text-white px-8 py-3 rounded-full font-semibold hover:bg-[#FF7B35] transition"
+        >
+          Watch the agent work
+        </Link>
+        <Link
+          href="/sign-up"
+          className="border border-white/30 text-white px-8 py-3 rounded-full font-semibold hover:border-white/60 transition"
         >
           Get started
         </Link>
