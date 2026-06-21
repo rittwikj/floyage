@@ -4,6 +4,8 @@ import { ClerkProvider, UserButton, useUser } from '@clerk/nextjs'
 import { useRouter } from 'next/navigation'
 import { useEffect, useState } from 'react'
 
+const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001'
+
 type RecoveryStep = {
   type: string
   status: 'pending' | 'running' | 'success' | 'failed'
@@ -132,15 +134,15 @@ function DashboardContent() {
     try {
       const clerkId = user?.id || 'mock-clerk-id'
       
-      const statsRes = await fetch(`http://localhost:3001/api/dashboard/stats?clerkId=${clerkId}`)
+      const statsRes = await fetch(`${API_URL}/api/dashboard/stats?clerkId=${clerkId}`)
       const statsData = await statsRes.json()
       setStats(statsData)
 
-      const recRes = await fetch(`http://localhost:3001/api/dashboard/recoveries?clerkId=${clerkId}`)
+      const recRes = await fetch(`${API_URL}/api/dashboard/recoveries?clerkId=${clerkId}`)
       const recData = await recRes.json()
       setRecoveries(recData)
 
-      const claimRes = await fetch(`http://localhost:3001/api/dashboard/claims?clerkId=${clerkId}`)
+      const claimRes = await fetch(`${API_URL}/api/dashboard/claims?clerkId=${clerkId}`)
       const claimData = await claimRes.json()
       setClaims(claimData)
     } catch (err) {
@@ -159,7 +161,7 @@ function DashboardContent() {
     setNlpLoading(true)
     setNlpResult(null)
     try {
-      const res = await fetch('http://localhost:3001/api/nlp-search', {
+      const res = await fetch(`${API_URL}/api/nlp-search`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: nlpQuery }),
@@ -177,13 +179,13 @@ function DashboardContent() {
     e.preventDefault()
     setSimStatus('Simulating...')
     try {
-      await fetch('http://localhost:3001/api/dashboard/seed', {
+      await fetch(`${API_URL}/api/dashboard/seed`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ clerkId: user?.id || 'mock-clerk-id' }),
       })
 
-      const res = await fetch('http://localhost:3001/webhooks/flightaware', {
+      const res = await fetch(`${API_URL}/webhooks/flightaware`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -208,7 +210,7 @@ function DashboardContent() {
   const handleResetDb = async () => {
     setSimStatus('Resetting...')
     try {
-      const res = await fetch('http://localhost:3001/api/dashboard/seed', {
+      const res = await fetch(`${API_URL}/api/dashboard/seed`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ clerkId: user?.id || 'mock-clerk-id' }),

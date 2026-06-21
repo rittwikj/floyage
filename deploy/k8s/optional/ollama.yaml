@@ -1,0 +1,46 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: floyage-ollama
+  namespace: floyage
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: floyage-ollama
+  template:
+    metadata:
+      labels:
+        app: floyage-ollama
+    spec:
+      containers:
+        - name: ollama
+          image: ollama/ollama:0.3.12
+          ports:
+            - name: http
+              containerPort: 11434
+          volumeMounts:
+            - name: models
+              mountPath: /root/.ollama
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 4Gi
+      volumes:
+        - name: models
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: floyage-ollama
+  namespace: floyage
+spec:
+  selector:
+    app: floyage-ollama
+  ports:
+    - name: http
+      port: 11434
+      targetPort: http

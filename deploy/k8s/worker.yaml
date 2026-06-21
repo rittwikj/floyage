@@ -1,0 +1,60 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: floyage-worker
+  namespace: floyage
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: floyage-worker
+  template:
+    metadata:
+      labels:
+        app: floyage-worker
+    spec:
+      initContainers:
+        - name: migrate-database
+          image: floyage-api:kind
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - until npx prisma db push --schema packages/db/prisma/schema.prisma --skip-generate; do echo 'waiting for database'; sleep 3; done
+          envFrom:
+            - secretRef:
+                name: floyage-app-secrets
+      containers:
+        - name: worker
+          image: floyage-worker:kind
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: WORKER_HEALTH_PORT
+              value: "3002"
+          envFrom:
+            - configMapRef:
+                name: floyage-config
+            - secretRef:
+                name: floyage-app-secrets
+          ports:
+            - name: health
+              containerPort: 3002
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: health
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi

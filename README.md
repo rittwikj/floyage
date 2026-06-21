@@ -78,6 +78,36 @@ npm run smoke-test
 
 You should see ✅ for each service. Fix any ❌ before building further.
 
+## Run the complete stack in kind
+
+The repository includes production-shaped container images, Kubernetes probes, resource limits, database initialization, and a repeatable end-to-end verification path for a local [kind](https://kind.sigs.k8s.io/) cluster.
+
+Prerequisites: Docker Desktop, `kubectl`, and `kind`.
+
+```bash
+# Creates the cluster, builds and loads all images, deploys every core service,
+# waits for readiness, and runs the end-to-end smoke test.
+npm run kind:deploy
+```
+
+| Service | kind URL |
+|---|---|
+| Web and agent console | http://localhost:30080/agent |
+| API health | http://localhost:30081/health |
+| API readiness | http://localhost:30081/ready |
+| Temporal UI | http://localhost:30088 |
+
+Useful lifecycle commands:
+
+```bash
+npm run kind:build                 # rebuild three application images
+npm run kind:deploy -- --skip-build # reuse existing images
+npm run kind:smoke                 # rerun all integration checks
+npm run kind:delete                # remove the local cluster
+```
+
+The deploy script reads existing ignored API and web environment files, creates a Kubernetes Secret without checking credentials into Git, and always replaces `DATABASE_URL` with the in-cluster PostgreSQL address. The default stack uses deterministic NLP fallback when Ollama is absent. `deploy/k8s/optional/ollama.yaml` is supplied for resource-rich clusters.
+
 ---
 
 ## API Keys required

@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: floyage-config
+  namespace: floyage
+data:
+  NODE_ENV: production
+  TEMPORAL_ADDRESS: floyage-temporal:7233
+  WEB_URL: http://localhost:30080
+  CORS_ORIGINS: http://localhost:30080
+  OLLAMA_URL: http://floyage-ollama:11434
+  NLP_FALLBACK_ENABLED: "true"

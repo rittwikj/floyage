@@ -27,6 +27,7 @@ type TurnGroup = {
 }
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001'
+const TEMPORAL_UI_URL = process.env.NEXT_PUBLIC_TEMPORAL_UI_URL ?? 'http://localhost:8080'
 
 function Icon({ name, className = 'h-4 w-4' }: { name: 'activity' | 'shield' | 'route' | 'brain' | 'clock' | 'arrow' | 'check' | 'external'; className?: string }) {
   const paths = {
@@ -110,7 +111,7 @@ export default function AgentPage() {
               <span className="relative flex h-2 w-2"><span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-50" /><span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" /></span>
               Runtime online
             </span>
-            <a href="http://localhost:8080" target="_blank" rel="noreferrer" className="hidden items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-600 shadow-sm transition hover:border-slate-300 lg:flex">Temporal <Icon name="external" /></a>
+            <a href={TEMPORAL_UI_URL} target="_blank" rel="noreferrer" className="hidden items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-600 shadow-sm transition hover:border-slate-300 lg:flex">Temporal <Icon name="external" /></a>
           </div>
         </div>
       </header>

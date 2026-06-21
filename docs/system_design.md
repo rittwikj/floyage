@@ -54,7 +54,8 @@ The central architectural property is that recovery is **agentic and durable**. 
 | FlightAware-style webhook intake | Implemented | Matching, persistence, and workflow start |
 | EU261/UK261 assessment | Implemented | Deterministic rules engine |
 | Dashboard, claims, simulator, NLP UI | Implemented with mock/demo data | Dashboard polls REST endpoints |
-| Ollama natural-language parsing | Implemented when Ollama is available | External local service, not in Compose |
+| Natural-language parsing | Implemented | Ollama when available; deterministic parser fallback otherwise |
+| kind deployment and verification | Implemented | Complete core stack, health probes, migrations, and E2E smoke test |
 | Stripe subscription and BIN benefit routes | Partially implemented | Requires provider configuration and webhook raw-body support |
 | Duffel, hotel, car, contact, and claim provider calls | Stub | Activity boundaries and persistence exist; provider calls do not |
 | Pusher real-time delivery | Helper only | Dashboard currently polls every four seconds |
@@ -945,7 +946,216 @@ flowchart TB
 
 Docker Compose starts only PostgreSQL, Temporal, and Temporal UI. The web, API, worker, and optional Ollama processes run separately.
 
-### 15.2 Startup order
+### 15.2 kind deployment
+
+The kind profile deploys the complete core runtime into one `floyage` namespace. Application images are built locally, loaded directly into the kind node, and never require a registry.
+
+```mermaid
+flowchart TB
+    Browser[Host browser]
+
+    subgraph Kind["kind cluster: floyage"]
+        subgraph Namespace["namespace: floyage"]
+            WebSvc["Web NodePort 30080"] --> WebPod["Next.js pod"]
+            APISvc["API NodePort 30081"] --> APIPod["Fastify pod"]
+            UISvc["Temporal UI NodePort 30088"] --> UIPod["Temporal UI pod"]
+            APIPod --> PGService["PostgreSQL service"] --> PGPod[(PostgreSQL pod)]
+            APIPod --> TemporalService["Temporal service"] --> TemporalPod["Temporal server pod"]
+            WorkerPod["Worker pod"] --> TemporalService
+            WorkerPod --> PGService
+            UIPod --> TemporalService
+            Config[ConfigMap] --> APIPod
+            Config --> WorkerPod
+            Secrets[Secret] --> APIPod
+            Secrets --> WorkerPod
+            Secrets --> WebPod
+        end
+    end
+
+    Browser -->|localhost:30080| WebSvc
+    Browser -->|localhost:30081| APISvc
+    Browser -->|localhost:30088| UISvc
+```
+
+| Deployment | Image | Readiness contract | State |
+|---|---|---|---|
+| `floyage-web` | `floyage-web:kind` | `GET /agent` | Stateless |
+| `floyage-api` | `floyage-api:kind` | `GET /ready`, including SQL query | Stateless |
+| `floyage-worker` | `floyage-worker:kind` | `GET /health` after Temporal connection | Stateless; workflow state is in Temporal |
+| `floyage-postgres` | `postgres:16-alpine` | `pg_isready` | Disposable `emptyDir` in kind |
+| `floyage-temporal` | `temporalio/auto-setup:1.23.0` | TCP 7233 | Metadata in PostgreSQL |
+| `floyage-temporal-ui` | `temporalio/ui:2.26.2` | `GET /` | Stateless |
+
+The API and worker both have an init container that runs `prisma db push` against the in-cluster database. This makes a fresh namespace self-initializing while remaining safe if both deployments start concurrently. Credentials are materialized by `scripts/kind/deploy.sh` from ignored local environment files; no provider secrets live in the Kubernetes YAML.
+
+The smoke test verifies more than pod readiness. It exercises API liveness and database readiness, runs the bounded local recovery agent, parses a natural-language itinerary, seeds relational data, sends a disruption webhook, waits for the resulting Temporal workflow to finish through the worker, reads the persisted recovery, and loads both web UIs.
+
+```mermaid
+sequenceDiagram
+    participant Test as Smoke test
+    participant API as Fastify API
+    participant DB as PostgreSQL
+    participant Temporal as Temporal
+    participant Worker as Recovery worker
+    participant Web as Next.js and Temporal UI
+
+    Test->>API: GET /health and /ready
+    API->>DB: SELECT 1
+    Test->>API: POST /api/agent/demo
+    API-->>Test: completed bounded trace
+    Test->>API: POST /api/dashboard/seed
+    API->>DB: seed traveler and booking
+    Test->>API: POST /webhooks/flightaware
+    API->>Temporal: start recovery workflow
+    Temporal->>Worker: workflow and activity tasks
+    Worker->>DB: persist steps and terminal status
+    Test->>API: poll recovery state
+    API-->>Test: completed or partial workflow
+    Test->>Web: GET agent UI and Temporal UI
+```
+
+Run `npm run kind:deploy` for first deployment, `npm run kind:smoke` to verify an existing deployment, and `npm run kind:delete` to remove it. The optional Ollama deployment is not enabled by default because downloading and serving a model materially increases local memory and startup time; the API remains functional through its deterministic fallback parser.
+
+#### 15.2.1 Deployment artifact inventory
+
+| Artifact | Responsibility |
+|---|---|
+| `.dockerignore` | Removes local dependencies, builds, credentials, Git metadata, and screenshots from image contexts |
+| `Dockerfile.web` | Builds the Next.js production bundle with browser-visible API and Temporal UI URLs |
+| `Dockerfile.api` | Generates Prisma, compiles shared agent/API packages, and runs Fastify under `tini` |
+| `Dockerfile.worker` | Generates Prisma, compiles agent/worker packages, and runs the Temporal worker under `tini` |
+| `deploy/kind/cluster.yaml` | Creates the `floyage` control-plane node and maps host ports 30080, 30081, and 30088 |
+| `deploy/k8s/namespace.yaml` | Owns the isolated `floyage` namespace |
+| `deploy/k8s/configmap.yaml` | Supplies non-secret service discovery, CORS, environment, and NLP fallback settings |
+| `deploy/k8s/postgres.yaml` | Runs PostgreSQL and its internal ClusterIP service |
+| `deploy/k8s/temporal.yaml` | Runs Temporal auto-setup against PostgreSQL and exposes gRPC inside the cluster |
+| `deploy/k8s/temporal-ui.yaml` | Runs the Temporal console and exposes it through NodePort 30088 |
+| `deploy/k8s/api.yaml` | Runs the API, database initializer, health probes, resource policy, ClusterIP, and NodePort 30081 |
+| `deploy/k8s/worker.yaml` | Runs the recovery task-queue worker, initializer, and worker health probes |
+| `deploy/k8s/web.yaml` | Runs the web application with probes and NodePort 30080 |
+| `deploy/k8s/kustomization.yaml` | Defines the complete core resource set applied by `kubectl apply -k` |
+| `deploy/k8s/optional/ollama.yaml` | Optional CPU/GPU-intensive local model server; excluded from the default kustomization |
+| `scripts/kind/build-images.sh` | Builds all application images with the kind browser URLs baked into Next.js |
+| `scripts/kind/deploy.sh` | Creates/reuses the cluster, loads images, materializes secrets, applies resources, rolls out, and verifies |
+| `scripts/kind/smoke-test.sh` | Waits for all deployments and starts the functional smoke suite |
+| `scripts/kind/smoke-test.mjs` | Exercises health, agent, NLP, persistence, webhook, Temporal, worker, and UI paths |
+
+#### 15.2.2 Build and deployment pipeline
+
+```mermaid
+flowchart LR
+    Source[Workspace source] --> Build[Build three OCI images]
+    Env[Ignored local env files] --> Secret[Create or update Kubernetes Secret]
+    Build --> Load[kind load docker-image]
+    KindConfig[Kind cluster config] --> Cluster[Create or reuse cluster]
+    Load --> Node[Control-plane containerd]
+    Manifests[Kustomize resource set] --> Apply[kubectl apply]
+    Secret --> Apply
+    Cluster --> Apply
+    Node --> Restart[Restart application deployments]
+    Apply --> Restart
+    Restart --> Rollout[Wait for six Available deployments]
+    Rollout --> Smoke[Run functional smoke test]
+    Smoke --> Ready[Verified local platform]
+```
+
+The three locally built images intentionally use stable `:kind` tags. `deploy.sh` therefore performs a rollout restart after loading images so an existing cluster cannot continue running an older image with the same tag. Infrastructure pods are left undisturbed on application-only redeploys.
+
+#### 15.2.3 Network and service-discovery contract
+
+| Consumer | Destination | Address used inside cluster | Host exposure |
+|---|---|---|---|
+| Browser | Web | n/a | `localhost:30080` → NodePort 30080 → pod 3000 |
+| Browser/dashboard | API | n/a | `localhost:30081` → NodePort 30081 → pod 3001 |
+| Browser/operator | Temporal UI | n/a | `localhost:30088` → NodePort 30088 → pod 8080 |
+| API | PostgreSQL | `floyage-postgres:5432` | None |
+| API | Temporal | `floyage-temporal:7233` | None |
+| Worker | PostgreSQL | `floyage-postgres:5432` | None |
+| Worker | Temporal | `floyage-temporal:7233` | None |
+| Temporal server | PostgreSQL | `floyage-postgres:5432` | None |
+| Temporal UI | Temporal server | `floyage-temporal:7233` | None |
+| API | Optional Ollama | `floyage-ollama:11434` | None |
+
+Only browser-facing services use NodePort. PostgreSQL, Temporal gRPC, the worker health server, and optional Ollama remain cluster-internal. The kind node's `extraPortMappings` make those NodePorts reachable from the host without an ingress controller.
+
+#### 15.2.4 Startup and readiness ordering
+
+1. kind creates the control-plane node and Kubernetes system services.
+2. Application images are loaded into the node's container runtime.
+3. The namespace and `floyage-app-secrets` Secret are created.
+4. Kustomize applies PostgreSQL, Temporal, Temporal UI, API, worker, web, ConfigMap, and services.
+5. PostgreSQL becomes ready through `pg_isready`.
+6. API and worker init containers repeatedly run Prisma synchronization until PostgreSQL accepts connections.
+7. Temporal auto-setup creates its schemas and starts gRPC on port 7233.
+8. The worker explicitly connects to `TEMPORAL_ADDRESS`; only then does `/health` return 200.
+9. API readiness runs a real `SELECT 1`; web and Temporal UI readiness load their public routes.
+10. Deployment rollout gates complete before the functional smoke test begins.
+
+This ordering is dependency-driven rather than sleep-driven. Restarting PostgreSQL or Temporal temporarily removes dependent pods from readiness without requiring a new image.
+
+#### 15.2.5 Health, resource, and state model
+
+| Component | Liveness | Readiness | CPU request | Memory request / limit | Persistence |
+|---|---|---|---:|---:|---|
+| Web | `GET /agent` | `GET /agent` | 50m | 128Mi / 512Mi | Stateless |
+| API | `GET /health` | `GET /ready` plus SQL | 100m | 128Mi / 512Mi | PostgreSQL |
+| Worker | `GET /health` | `GET /health` after Temporal connection | 100m | 128Mi / 512Mi | Temporal history and PostgreSQL |
+| PostgreSQL | `pg_isready` | `pg_isready` | 100m | 128Mi / 512Mi | `emptyDir` for disposable kind data |
+| Temporal | TCP 7233 | TCP 7233 | 200m | 256Mi / 1Gi | PostgreSQL |
+| Temporal UI | n/a | `GET /` | 50m | 64Mi / 256Mi | Stateless |
+
+The default profile is intentionally disposable. Deleting the cluster deletes PostgreSQL data. A persistent development profile should replace `emptyDir` with a PersistentVolumeClaim; production should use managed PostgreSQL and a supported Temporal deployment or Temporal Cloud.
+
+#### 15.2.6 Configuration and secret flow
+
+```mermaid
+flowchart TB
+    ApiEnv[apps/api/.env] --> DeployScript[deploy.sh]
+    WebEnv[apps/web/.env.local] --> DeployScript
+    InternalDB[Generated in-cluster DATABASE_URL] --> DeployScript
+    DeployScript --> KSecret[floyage-app-secrets]
+    KConfig[floyage-config ConfigMap] --> API
+    KConfig --> Worker
+    KSecret --> API
+    KSecret --> Worker
+    KSecret --> Web
+    BuildArgs[Public kind URLs and Clerk publishable key] --> WebImage[Next.js image]
+```
+
+Provider keys remain in ignored local files and are sent only to the local cluster Secret. `DATABASE_URL` is always replaced with the cluster service address, preventing accidental connection to the developer-host database. `NEXT_PUBLIC_*` values are public build-time inputs and must never contain secrets.
+
+#### 15.2.7 Operations and troubleshooting
+
+```bash
+# First deployment or full rebuild
+npm run kind:deploy
+
+# Redeploy already-built images
+npm run kind:deploy -- --skip-build
+
+# Repeat the E2E verification
+npm run kind:smoke
+
+# Inspect workload state and logs
+kubectl -n floyage get pods -o wide
+kubectl -n floyage logs deployment/floyage-api --tail=200
+kubectl -n floyage logs deployment/floyage-worker --tail=200
+kubectl -n floyage describe deployment floyage-worker
+
+# Remove all disposable cluster state
+npm run kind:delete
+```
+
+| Symptom | Primary check | Likely cause |
+|---|---|---|
+| API pod waits in init | PostgreSQL pod and init-container logs | Database not ready or invalid `DATABASE_URL` |
+| Worker crash-loops | Worker logs and `TEMPORAL_ADDRESS` | Temporal DNS/address unavailable |
+| Web loads but API calls fail | Browser network panel and API `/ready` | Wrong build-time `NEXT_PUBLIC_API_URL` or CORS origin |
+| NLP returns fallback mode | API logs and optional Ollama pod | Expected when Ollama is not deployed or model is absent |
+| Host port is unavailable | `docker ps` and kind node mappings | Another process owns 30080, 30081, or 30088 |
+| Updated code is not visible | Pod image ID and rollout timestamp | Image was rebuilt but not loaded/restarted |
+
+### 15.3 Local startup order
 
 1. `npm install`
 2. Copy and configure application environment files.
@@ -956,7 +1166,7 @@ Docker Compose starts only PostgreSQL, Temporal, and Temporal UI. The web, API, 
 7. Optionally start Ollama with the configured Gemma model.
 8. Run `npm run smoke-test`.
 
-### 15.3 Production target topology
+### 15.4 Production target topology
 
 ```mermaid
 flowchart TB
@@ -987,10 +1197,13 @@ flowchart TB
 |---|---|---|
 | `DATABASE_URL` | API, worker, Prisma | PostgreSQL connection |
 | `WEB_URL` | API | CORS and Stripe redirect origin |
+| `CORS_ORIGINS` | API | Additional comma-separated browser origins |
 | `PORT` | API | Fastify port, default `3001` |
 | `NEXT_PUBLIC_API_URL` | Web | API base URL, default `http://localhost:3001` |
 | `TEMPORAL_ADDRESS` | API, worker | Temporal endpoint, default `localhost:7233` |
 | `TEMPORAL_NAMESPACE` | API | Temporal namespace, default `default` |
+| `WORKER_HEALTH_PORT` | Worker | Kubernetes probe server, default `3002` |
+| `NLP_FALLBACK_ENABLED` | API | Deterministic parser when Ollama is unavailable |
 | `CLERK_SECRET_KEY` | API or auth environment | Server identity configuration |
 | `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | Web | Clerk browser configuration |
 
@@ -1065,7 +1278,24 @@ Every production log and trace should include:
 
 `npm run build` uses Turborepo to compile the agent package, API, worker, and Next.js application. Next.js also performs lint and TypeScript validation during its production build.
 
-### 18.3 Recommended test pyramid
+### 18.3 kind end-to-end validation
+
+`npm run kind:smoke` is the deployment acceptance test. A successful run proves the following connected behavior:
+
+1. every Kubernetes Deployment reports `Available`;
+2. API liveness responds and API readiness can query PostgreSQL;
+3. the API exposes the durable agent architecture descriptor;
+4. the bounded local recovery agent reaches `completed` or a valid `partial` terminal state;
+5. the NLP endpoint extracts a JFK-to-LHR request, using Ollama or deterministic fallback;
+6. seed data is written to PostgreSQL;
+7. a FlightAware-style cancellation matches exactly one confirmed booking;
+8. the API starts a Temporal workflow on `floyage-recovery`;
+9. the worker executes the workflow and persists a successful terminal recovery status;
+10. the Next.js agent console and Temporal UI return successful HTTP responses.
+
+The verified 2026-06-21 kind run completed all checks with six deployments at `1/1`, no application pod restarts, and a Temporal recovery workflow in `completed` state.
+
+### 18.4 Recommended test pyramid
 
 ```mermaid
 flowchart TB
@@ -1096,12 +1326,12 @@ Priority additions:
 4. Flight webhook signatures and provider event idempotency are not implemented.
 5. The Stripe webhook expects `rawBody`, but raw-body registration is not shown in the API bootstrap.
 6. Dashboard identity is accepted through a query parameter and falls back to demo data.
-7. The dashboard simulator seeds its main booking as `disrupted`, while the webhook matcher requires `confirmed`; this can prevent the seeded booking from matching the simulated webhook.
-8. Pusher publishing exists as a helper but is not connected to worker step events; the dashboard polls instead.
-9. Agent working memory is durable in Temporal history and step records, but the complete trace is not stored as a dedicated database document.
-10. There is no compensation action for a successful EU261 assessment when auto-file authority is false beyond simply skipping filing.
-11. No cancellation compensation or rollback is implemented for partially completed provider side effects.
-12. Docker Compose uses one PostgreSQL instance for both Floyage and Temporal in local development.
+7. Pusher publishing exists as a helper but is not connected to worker step events; the dashboard polls instead.
+8. Agent working memory is durable in Temporal history and step records, but the complete trace is not stored as a dedicated database document.
+9. There is no compensation action for a successful EU261 assessment when auto-file authority is false beyond simply skipping filing.
+10. No cancellation compensation or rollback is implemented for partially completed provider side effects.
+11. Docker Compose and the disposable kind profile each use one PostgreSQL server for both Floyage and Temporal databases.
+12. The kind profile uses `emptyDir`; cluster deletion intentionally removes all local application and Temporal state.
 13. The shared `RecoveryStepType` union still lists only the original six activity names, while the database and agent runtime now also emit inspect, search, rank, and assessment steps.
 
 ---
@@ -1155,14 +1385,15 @@ flowchart LR
 
 ## Appendix A: Local ports
 
-| Service | Port |
-|---|---:|
-| Next.js web | `3000` by default; `3002` in production preview examples |
-| Fastify API | `3001` |
-| PostgreSQL | `5432` |
-| Temporal server | `7233` |
-| Temporal UI | `8080` |
-| Ollama | `11434` |
+| Service | Process/Compose port | kind host port | kind internal address |
+|---|---:|---:|---|
+| Next.js web | `3000`; often previewed on `3002` | `30080` | `floyage-web:3000` |
+| Fastify API | `3001` | `30081` | `floyage-api:3001` |
+| Worker health | n/a | not exposed | pod port `3002` |
+| PostgreSQL | `5432` | not exposed | `floyage-postgres:5432` |
+| Temporal server | `7233` | not exposed | `floyage-temporal:7233` |
+| Temporal UI | `8080` | `30088` | `floyage-temporal-ui:8080` |
+| Ollama | `11434` | not exposed | `floyage-ollama:11434` when installed |
 
 ## Appendix B: Primary commands
 
@@ -1175,12 +1406,45 @@ npm run dev
 npm run build
 npm run test --workspace=@floyage/agent
 npm run smoke-test
+npm run kind:build
+npm run kind:deploy
+npm run kind:smoke
+npm run kind:delete
 ```
 
 ## Appendix C: Product screenshots
 
-- `docs/dashboard_disruption.png`
-- `docs/dashboard_claims.png`
-- `docs/dashboard_nlp_search.png`
-- `docs/agent_recovery_overview.png`
-- `docs/agent_recovery_completed.png`
+These captures use the current v3 agentic web bundle. Local-process and kind deployments render the same UI; only their API and Temporal endpoint configuration differs.
+
+### Disruption recovery dashboard
+
+![Disruption recovery dashboard](dashboard_disruption.png)
+
+### Claims workspace
+
+![Claims workspace](dashboard_claims.png)
+
+### Natural-language trip search
+
+![Natural-language trip search](dashboard_nlp_search.png)
+
+### Agent recovery architecture
+
+![Agent recovery architecture](agent_recovery_overview.png)
+
+### Completed agent recovery trace
+
+![Completed agent recovery trace](agent_recovery_completed.png)
+
+## Appendix D: kind acceptance checklist
+
+- [x] Docker, kind, and kubectl prerequisites available
+- [x] Three application images build successfully
+- [x] Images load into the `floyage` kind node
+- [x] Namespace, ConfigMap, Secret, six Deployments, and five Services apply successfully
+- [x] PostgreSQL and Prisma initialization complete
+- [x] Temporal server and UI become ready
+- [x] API SQL readiness succeeds
+- [x] Worker connects to the configured Temporal service and polls `floyage-recovery`
+- [x] Web/API/Temporal host mappings respond on 30080/30081/30088
+- [x] Webhook-to-workflow-to-database smoke test completes
