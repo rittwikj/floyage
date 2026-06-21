@@ -1,152 +1,711 @@
-# System Design Document: Floyage (Trip Disruption Recovery Platform)
+# Floyage System Architecture
 
-This document provides a comprehensive overview of the architecture, components, call flows, and database designs of Floyage. As a Google Principal Software Engineer, I also detail design tradeoffs, resilience mechanisms, and scalability pathways to elevate this system to global travel scale.
+> Implementation reference for the Floyage trip-disruption recovery platform.
+>
+> This document describes the code as it exists today. Sections labeled **implemented**, **demo**, or **stub** deliberately distinguish working behavior from planned provider integrations.
+
+## Table of contents
+
+1. [System purpose](#1-system-purpose)
+2. [Architecture principles](#2-architecture-principles)
+3. [System context](#3-system-context)
+4. [Container architecture](#4-container-architecture)
+5. [Repository and component inventory](#5-repository-and-component-inventory)
+6. [Agent runtime](#6-agent-runtime)
+7. [End-to-end disruption recovery](#7-end-to-end-disruption-recovery)
+8. [API reference](#8-api-reference)
+9. [Web application](#9-web-application)
+10. [Temporal worker and activities](#10-temporal-worker-and-activities)
+11. [Data architecture](#11-data-architecture)
+12. [EU261 and UK261 engine](#12-eu261-and-uk261-engine)
+13. [Authentication, authorization, and safety](#13-authentication-authorization-and-safety)
+14. [Failure handling and durability](#14-failure-handling-and-durability)
+15. [Deployment topology](#15-deployment-topology)
+16. [Configuration](#16-configuration)
+17. [Observability](#17-observability)
+18. [Testing and validation](#18-testing-and-validation)
+19. [Known limitations](#19-known-limitations)
+20. [Production evolution](#20-production-evolution)
 
 ---
 
-## 1. System Architecture Style
+## 1. System purpose
 
-Floyage is designed as a **Microservices-oriented, Event-Triggered, and Orchestrated Saga** system. It leverages stateful workflows to manage highly complex, asynchronous, and long-running operations (such as rebooking flights or monitoring compensation claims which take weeks).
+Floyage detects material flight disruptions and coordinates recovery actions on behalf of a traveler. A recovery may include:
 
-### Architectural Diagram
+- finding and ranking replacement flights;
+- rebooking when the traveler has granted authority;
+- adjusting connected hotel and car reservations;
+- notifying opted-in contacts;
+- assessing EU261 or UK261 compensation eligibility;
+- filing eligible regulatory and card-benefit claims;
+- exposing the complete execution trace in a traveler-facing operations console.
+
+The central architectural property is that recovery is **agentic and durable**. The system does not execute a fixed list of six steps. It repeatedly observes the current state, chooses one contextually relevant tool, records the result, and replans until it reaches a terminal condition.
+
+### Current implementation status
+
+| Capability | Status | Notes |
+|---|---|---|
+| Agent planner and bounded execution loop | Implemented | Shared `@floyage/agent` package |
+| Durable orchestration | Implemented | Temporal workflow and retryable activities |
+| Agent console and trace visualization | Implemented | Public `/agent` route |
+| Local safe agent scenario | Implemented | `POST /api/agent/demo` |
+| FlightAware-style webhook intake | Implemented | Matching, persistence, and workflow start |
+| EU261/UK261 assessment | Implemented | Deterministic rules engine |
+| Dashboard, claims, simulator, NLP UI | Implemented with mock/demo data | Dashboard polls REST endpoints |
+| Ollama natural-language parsing | Implemented when Ollama is available | External local service, not in Compose |
+| Stripe subscription and BIN benefit routes | Partially implemented | Requires provider configuration and webhook raw-body support |
+| Duffel, hotel, car, contact, and claim provider calls | Stub | Activity boundaries and persistence exist; provider calls do not |
+| Pusher real-time delivery | Helper only | Dashboard currently polls every four seconds |
+
+---
+
+## 2. Architecture principles
+
+1. **Durable control plane.** Temporal owns long-running recovery state, retries, and replay.
+2. **Pure planning, effectful tools.** The planner is deterministic; external actions run only in Temporal activities.
+3. **One action per turn.** Every agent turn produces one decision, one tool invocation, and one observation.
+4. **Traveler authority is data.** Booking and filing permissions are loaded into agent context and enforced before side effects.
+5. **Bounded autonomy.** A 14-turn budget and duplicate-tool guard prevent runaway behavior.
+6. **Eligibility before filing.** EU261 filing depends on a successful eligibility observation.
+7. **Shared contracts.** Domain types and agent contracts live in workspace packages rather than being duplicated across apps.
+8. **Honest local operation.** The demo path uses deterministic sandbox tools and works without paid provider credentials.
+
+---
+
+## 3. System context
 
 ```mermaid
-graph TD
-    subgraph Client Layer
-        Web["Next.js Web Frontend (Port 3000)"]
+flowchart LR
+    Traveler[Traveler]
+    Operator[Operations user]
+    FlightAware[Flight status provider]
+    Clerk[Clerk identity]
+    Stripe[Stripe]
+    Ollama[Ollama and Gemma]
+    Providers[Travel and messaging providers]
+
+    subgraph Floyage[Floyage platform]
+        Web[Web experience]
+        Recovery[Agentic recovery system]
+        Claims[Claims and benefit services]
     end
 
-    subgraph Authentication & CDN
-        Clerk["Clerk Auth"]
-    end
-
-    subgraph API Gateway & Service Layer
-        API["Fastify API Server (Port 3001)"]
-    end
-
-    subgraph Storage Layer
-        DB[("PostgreSQL Database (Prisma)")]
-    end
-
-    subgraph Event & Workflow Orchestration
-        Temp["Temporal.io Server (Port 7233)"]
-        Worker["Temporal Worker Pool"]
-    end
-
-    subgraph Core AI Services
-        Ollama["Local Gemma AI (Ollama - Port 11434)"]
-    end
-
-    subgraph External GDS & Flight APIs
-        Duffel["Duffel API (GDS Rebooking)"]
-        FlightAware["FlightAware AeroAPI"]
-        Twilio["Twilio (SMS Gateway)"]
-        Stripe["Stripe (Subscription & Claims Payouts)"]
-    end
-
-    %% Connections
-    Web -->|Auth Sessions| Clerk
-    Web -->|REST API Requests| API
-    API -->|Read/Write User Data| DB
-    API -->|Trigger Workflows| Temp
-    Temp -->|Poll & Execute Tasks| Worker
-    Worker -->|Read/Write Step Status| DB
-    
-    %% Webhook Triggers
-    FlightAware -->|Flight Status Webhooks| API
-    
-    %% API External Integrations
-    API -->|Local LLM Parsing| Ollama
-    Worker -->|Search & Ticket Booking| Duffel
-    Worker -->|SMS Notification Alerts| Twilio
-    Worker -->|Subscription Sync & Card Payouts| Stripe
+    Traveler -->|review, authorize, monitor| Web
+    Operator -->|simulate and inspect| Web
+    Web --> Recovery
+    Web --> Claims
+    Clerk <-->|identity session| Web
+    FlightAware -->|disruption webhook| Recovery
+    Recovery -->|search, book, notify| Providers
+    Claims <-->|subscription events| Stripe
+    Web -->|natural-language query| Ollama
 ```
 
----
+### Actors
 
-## 2. Component Design Details
-
-### 2.1 Next.js Web Application (`apps/web`)
-- **Role**: Client interface resembling premium travel hubs (Expedia/Trivago).
-- **Core Functionality**:
-  - Displays metrics, active recoveries, step timelines, and compensation claims.
-  - Hosts a Gemma AI Natural Language search interface.
-  - Implements a developer simulator panel to trigger mock webhooks.
-- **Dependencies**: React, Next.js, Clerk (Auth Client), Pusher (Real-time updates).
-
-### 2.2 Fastify API Server (`apps/api`)
-- **Role**: API Gateway & Webhook handler.
-- **Core Functionality**:
-  - `POST /webhooks/flightaware`: Parses incoming flight disruptions (cancelled, delayed, diverted) and maps them to active passenger bookings.
-  - `POST /api/nlp-search`: Interfaces with Ollama to extract travel coordinates using Gemma.
-  - `/api/dashboard/*`: Returns user statistics, active recovery steps, and billing data.
-  - Interfaces with the Temporal Client to start workflows.
-
-### 2.3 Temporal Worker & Orchestrator (`apps/worker`)
-- **Role**: Stateful orchestration pool.
-- **Core Functionality**:
-  - Hosts `recoveryWorkflow` representing the Saga transaction.
-  - Hosts independent, retriable **Activities**:
-    - `rebookFlight` (via Duffel API)
-    - `updateCarRental` / `notifyHotel` / `notifyContacts` (via Twilio/Stripe/Pusher)
-    - `fileEU261` (EU compensation processing)
-    - `fileCardClaim` (credit card trip protection benefits filing)
+| Actor | Responsibility |
+|---|---|
+| Traveler | Owns bookings, preferences, contacts, cards, and recovery authority |
+| Operations user | Reviews recoveries and can trigger local simulation tools |
+| Flight-status provider | Supplies cancellation, delay, and diversion events |
+| Identity provider | Authenticates protected dashboard users |
+| Travel providers | Search and book replacement inventory or update linked reservations |
+| Claims providers | Accept regulatory, insurance, or card-benefit claims |
 
 ---
 
-## 3. Data Design & Entity Relationship Diagram (ERD)
+## 4. Container architecture
 
-The PostgreSQL schema is managed via Prisma and focuses on decoupling bookings, disruptions, recoveries, and financial claims.
+```mermaid
+flowchart TB
+    Browser[Browser]
+
+    subgraph WebTier[Web tier]
+        Next["Next.js application<br/>ports 3000 or 3002"]
+    end
+
+    subgraph ServiceTier[Service tier]
+        API["Fastify API<br/>port 3001"]
+        Worker["Temporal worker<br/>floyage-recovery queue"]
+    end
+
+    subgraph SharedCode[Shared workspace packages]
+        AgentPkg["@floyage/agent"]
+        TypesPkg["@floyage/types"]
+        EU261Pkg["@floyage/eu261"]
+        DBPkg["@floyage/db"]
+    end
+
+    subgraph Infrastructure[Local infrastructure]
+        Postgres[("PostgreSQL<br/>port 5432")]
+        Temporal["Temporal server<br/>port 7233"]
+        TemporalUI["Temporal UI<br/>port 8080"]
+    end
+
+    subgraph OptionalServices[Optional integrations]
+        Clerk[Clerk]
+        Ollama["Ollama<br/>port 11434"]
+        Stripe[Stripe]
+        External[Travel and messaging APIs]
+    end
+
+    Browser --> Next
+    Next -->|REST and JSON| API
+    Next --> Clerk
+    API --> DBPkg --> Postgres
+    API -->|start workflow| Temporal
+    API --> Ollama
+    API --> Stripe
+    Temporal -->|workflow and activity tasks| Worker
+    Worker --> AgentPkg
+    Worker --> EU261Pkg
+    Worker --> DBPkg
+    Worker --> External
+    API --> AgentPkg
+    API --> TypesPkg
+    TemporalUI --> Temporal
+```
+
+### Dependency direction
+
+```mermaid
+flowchart LR
+    Web["apps/web"] --> Types["packages/types"]
+    API["apps/api"] --> Agent["packages/agent"]
+    API --> Types
+    API --> EU261[packages/eu261]
+    API --> DB[packages/db]
+    Worker["apps/worker"] --> Agent
+    Worker --> Types
+    Worker --> EU261
+    Worker --> DB
+    EU261 --> Types
+    DB --> Prisma["@prisma/client"]
+```
+
+Applications may depend on packages; packages do not depend on applications. The agent package is provider-neutral and has no database or Temporal dependency.
+
+---
+
+## 5. Repository and component inventory
+
+```text
+floyage/
+├── apps/
+│   ├── web/                 Next.js user and operator interfaces
+│   ├── api/                 Fastify REST API and webhook ingress
+│   └── worker/              Temporal workflows and activities
+├── packages/
+│   ├── agent/               Planner, loop, memory, trace, demo tools
+│   ├── db/                  Prisma client and PostgreSQL schema
+│   ├── eu261/               EU261/UK261 eligibility engine
+│   └── types/               Shared domain contracts
+├── docs/                    Architecture and product screenshots
+├── docker-compose.yml       PostgreSQL and Temporal infrastructure
+├── turbo.json               Monorepo task graph
+└── package.json             Workspace scripts and dependencies
+```
+
+### 5.1 `apps/web`
+
+| Component | Responsibility |
+|---|---|
+| `src/app/page.tsx` | Public landing page and entry links |
+| `src/app/agent/page.tsx` | Professional agent console, policy toggle, live trace, demo execution |
+| `src/app/dashboard/page.tsx` | Recovery, claims, NLP search, metrics, and disruption simulator tabs |
+| `src/app/sign-in/...` | Clerk sign-in surface |
+| `src/app/sign-up/...` | Clerk registration surface |
+| `src/app/layout.tsx` | Global HTML metadata and stylesheet boundary |
+| `src/middleware.ts` | Public-route matching and Clerk protection for remaining routes |
+| `src/lib/api.ts` | Generic credentialed REST helpers |
+| `src/stores/recovery.ts` | Zustand recovery-run state and step updates |
+
+### 5.2 `apps/api`
+
+| Component | Responsibility |
+|---|---|
+| `src/index.ts` | Fastify bootstrap, CORS, Helmet, health route, route registration |
+| `src/routes/agent.ts` | Agent metadata and local safe demo execution |
+| `src/routes/webhooks/flightaware.ts` | Disruption filtering, booking match, run creation, Temporal trigger |
+| `src/routes/dashboard.ts` | Metrics, recoveries, claims, and local seed data |
+| `src/routes/nlp.ts` | Natural-language parsing through Ollama chat completion |
+| `src/routes/billing.ts` | Stripe checkout/webhook and BIN-benefit lookup |
+| `src/temporal/client.ts` | Lazy Temporal client and workflow start helper |
+| `src/lib/pusher.ts` | Optional Pusher client constructor and recovery update publisher |
+| `src/lib/smoke-test.ts` | Connectivity checks for API, database, Temporal, and Ollama |
+
+### 5.3 `apps/worker`
+
+| Component | Responsibility |
+|---|---|
+| `src/index.ts` | Worker process, workflow bundle, activity registration, task-queue polling |
+| `src/workflows/recovery.ts` | Durable agent loop hosted by Temporal |
+| `src/activities/agent.ts` | Context loading, generic tool dispatch, step persistence, run completion |
+| `src/activities/rebookFlight.ts` | Rebooking activity boundary; provider call is currently stubbed |
+| `src/activities/updateCarRental.ts` | Car update boundary; currently stubbed |
+| `src/activities/notifyHotel.ts` | Hotel notification boundary; currently stubbed |
+| `src/activities/notifyContacts.ts` | Contact notification boundary; currently stubbed |
+| `src/activities/fileEU261.ts` | Regulatory claim filing boundary; currently stubbed |
+| `src/activities/fileCardClaim.ts` | Card claim filing boundary; currently stubbed |
+
+### 5.4 Shared packages
+
+| Package | Public responsibility |
+|---|---|
+| `@floyage/agent` | Agent context, state, decisions, observations, trace, planner interface, policy planner, execution loop, demo executor |
+| `@floyage/db` | Singleton Prisma client and generated model exports |
+| `@floyage/eu261` | Jurisdiction, extraordinary-circumstance, distance, and compensation logic |
+| `@floyage/types` | Booking, disruption, recovery, claim, preference, contact, search, and webhook contracts |
+
+---
+
+## 6. Agent runtime
+
+### 6.1 Core contracts
+
+```mermaid
+classDiagram
+    class RecoveryAgentContext {
+        disruptionId
+        bookingId
+        userId
+        flightNum
+        origin
+        destination
+        disruptionType
+        delayMinutes
+        autoRecover
+        autoFileEU261
+        autoFileCardClaim
+        hasHotel
+        hasCarRental
+        contactsCount
+    }
+
+    class AgentState {
+        goal
+        context
+        observations[]
+        trace[]
+        turn
+    }
+
+    class AgentDecision {
+        type: act or complete
+        tool
+        reason
+        input
+        status
+    }
+
+    class AgentObservation {
+        tool
+        ok
+        summary
+        data
+    }
+
+    class RecoveryPlanner {
+        decide(state) AgentDecision
+    }
+
+    AgentState *-- RecoveryAgentContext
+    AgentState *-- AgentObservation
+    RecoveryPlanner --> AgentState
+    RecoveryPlanner --> AgentDecision
+```
+
+### 6.2 Observe-decide-act loop
+
+```mermaid
+stateDiagram-v2
+    [*] --> Initialize
+    Initialize --> Decide
+    Decide --> Complete: planner returns complete
+    Decide --> DuplicateGuard: planner selects tool
+    DuplicateGuard --> Failed: tool already observed
+    DuplicateGuard --> Act: first use of tool
+    Act --> Observe: success or caught error
+    Observe --> BudgetCheck
+    BudgetCheck --> Decide: turns remain
+    BudgetCheck --> Failed: 14-turn budget exhausted
+    Complete --> [*]
+    Failed --> [*]
+```
+
+For every action turn, the runtime emits:
+
+1. `thought` — the planner's reason;
+2. `action` — the tool name and input;
+3. `observation` — success/failure summary and structured data.
+
+Terminal events are `complete` or `guardrail`. The returned `AgentRunResult` contains status, summary, turn count, tools used, observations, and the full trace.
+
+### 6.3 Policy planner decision tree
+
+```mermaid
+flowchart TD
+    Start([Start]) --> Inspect{"Trip inspected?"}
+    Inspect -- No --> InspectTool[inspect_trip]
+    Inspect -- Yes --> RebookNeed{"Cancelled, diverted, or delay at least 120 min?"}
+
+    RebookNeed -- Yes --> Searched{"Alternatives searched?"}
+    Searched -- No --> Search[search_alternative_flights]
+    Searched -- Failed --> Partial([Partial and human escalation])
+    Searched -- Success --> Ranked{"Alternatives ranked?"}
+    Ranked -- No --> Rank[rank_alternatives]
+    Ranked -- Yes --> Authority{"autoRecover?"}
+    Authority -- No --> Approval([Needs approval])
+    Authority -- Yes --> Booked{"Rebooked?"}
+    Booked -- No --> Book[rebook_flight]
+    Booked -- Yes --> Connections
+
+    RebookNeed -- No --> Connections{"Linked services remain?"}
+    Connections -->|Car| Car[update_car_rental]
+    Connections -->|Hotel| Hotel[notify_hotel]
+    Connections -->|Contacts| Contacts[notify_contacts]
+    Connections -->|None| Assessed{"EU261 assessed?"}
+    Assessed -- No --> Assess[assess_eu261]
+    Assessed -- Eligible and authorized --> FileEU[file_eu261]
+    Assessed -- Ineligible or not authorized --> Card{"Card auto-file enabled?"}
+    Card -- Yes --> FileCard[file_card_claim]
+    Card -- No --> Done([Complete or partial])
+    FileEU --> Card
+    FileCard --> Done
+```
+
+### 6.4 Tool catalog
+
+| Tool | Reads | Side effect | Selection rule |
+|---|---|---|---|
+| `inspect_trip` | itinerary and policy context | None | Always first |
+| `search_alternative_flights` | disruption and itinerary | Provider query | Material disruption only |
+| `rank_alternatives` | search observation | None | Successful search only |
+| `rebook_flight` | ranked winner and authority | Ticket change | Ranked option plus `autoRecover` |
+| `update_car_rental` | recovered itinerary | Reservation change | Linked car and ready itinerary |
+| `notify_hotel` | recovered itinerary | Hotel notification | Linked hotel and ready itinerary |
+| `notify_contacts` | recovered itinerary and contact count | Message delivery | One or more opted-in contacts |
+| `assess_eu261` | route, cause, severity | None | Always before regulatory filing |
+| `file_eu261` | eligibility assessment | Claim creation/submission | Eligible plus auto-file authority |
+| `file_card_claim` | card policy | Claim creation/submission | Card auto-file authority |
+
+### 6.5 Guardrails
+
+| Guardrail | Enforcement |
+|---|---|
+| Maximum autonomy budget | Loop stops after 14 turns |
+| Duplicate side-effect prevention | Any repeated tool selection terminates the run as failed |
+| Rebooking authority | Planner returns `needs_approval` if `autoRecover` is false |
+| Regulatory eligibility gate | `file_eu261` is reachable only after an eligible assessment |
+| Contextual minimization | Hotel, car, and contact tools run only when corresponding context exists |
+| Exception containment | Tool exceptions become failed observations rather than escaping the loop |
+| Temporal retries | Each activity has a maximum of three attempts with exponential backoff |
+
+### 6.6 Planner extensibility
+
+`RecoveryPlanner` is an interface. `PolicyRecoveryPlanner` is the default deterministic implementation. A model-backed planner can be introduced without changing the loop or tool executor, provided it:
+
+- returns the same `AgentDecision` contract;
+- is invoked from an activity when non-deterministic model calls are required;
+- receives only bounded, redacted state;
+- remains subject to the duplicate-tool and turn-budget guards;
+- cannot directly execute provider side effects.
+
+---
+
+## 7. End-to-end disruption recovery
+
+### 7.1 Webhook-to-workflow sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant F as Flight status provider
+    participant A as Fastify API
+    participant D as PostgreSQL
+    participant T as Temporal server
+    participant W as Floyage worker
+    participant P as Agent planner
+    participant X as Tool activity
+
+    F->>A: POST /webhooks/flightaware
+    A->>A: Filter event type and delay threshold
+    A->>D: Find future confirmed bookings by flight number
+
+    loop each matched booking
+        A->>D: Create Disruption
+        A->>D: Set Booking.status = disrupted
+        A->>D: Create RecoveryRun(status=running)
+        A->>T: Start recoveryWorkflow
+        A->>D: Save Temporal workflow ID
+    end
+
+    T->>W: Dispatch workflow task
+    W->>D: loadRecoveryAgentContext activity
+    D-->>W: Booking, disruption, preferences, contacts
+
+    loop until terminal state
+        W->>P: decide(current state)
+        P-->>W: one tool and reason
+        W->>T: schedule executeRecoveryAgentTool
+        T->>X: activity task with retry policy
+        X->>D: create RecoveryStep(status=running)
+        X->>X: execute tool adapter
+        X->>D: persist observation and final step status
+        X-->>W: AgentObservation
+    end
+
+    W->>D: completeRecoveryAgentRun
+    W-->>T: workflow completed
+    A-->>F: matched and processed counts
+```
+
+### 7.2 Webhook filtering
+
+- Accepted disruption types: `cancelled`, `diverted`, and `delayed`.
+- Delays under 1,800 seconds are acknowledged and skipped.
+- Matching requires a case-insensitive flight number, a future departure, and booking status `confirmed`.
+- Bookings are processed concurrently with `Promise.allSettled`; one booking failure does not prevent other matches from starting.
+- The response reports `matched` and `processed` counts.
+
+### 7.3 Workflow identifiers
+
+| Identifier | Format or source | Purpose |
+|---|---|---|
+| Disruption ID | Prisma CUID | Domain disruption record |
+| Recovery run ID | Prisma CUID | Database parent for agent steps |
+| Workflow ID | `recovery-{disruptionId}` | Temporal idempotency and lookup |
+| Task queue | `floyage-recovery` | Worker routing |
+
+---
+
+## 8. API reference
+
+All routes are served by Fastify on port `3001`. CORS allows the configured `WEB_URL`, `http://localhost:3000`, and `http://localhost:3002`.
+
+### 8.1 Platform and agent
+
+| Method | Path | Purpose | Backing services |
+|---|---|---|---|
+| `GET` | `/health` | API liveness and timestamp | None |
+| `GET` | `/api/agent` | Agent metadata, guardrails, and tool catalog | None |
+| `POST` | `/api/agent/demo` | Execute deterministic local-safe scenario | `@floyage/agent` |
+
+`POST /api/agent/demo` accepts partial `RecoveryAgentContext` overrides. Unsupported disruption types return `400`. It does not write to the database or call third-party providers.
+
+### 8.2 Flight disruption intake
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/webhooks/flightaware` | Process material disruptions and start recoveries |
+| `POST` | `/webhooks/flightaware/test` | Return a development-only fake event |
+
+The current test route constructs and returns an event; it does not internally invoke the primary webhook handler.
+
+### 8.3 Dashboard
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/api/dashboard/stats?clerkId=...` | Claim count, recovered value, demo success rate, demo average time |
+| `GET` | `/api/dashboard/recoveries?clerkId=...` | Recovery runs with booking, disruption, and steps |
+| `GET` | `/api/dashboard/claims?clerkId=...` | Claims with booking context |
+| `POST` | `/api/dashboard/seed` | Reset and create local demonstration records |
+
+If no matching user exists, read endpoints return static mock data. The seed route writes a traveler, preferences, card benefits, card, bookings, disruption, recovery steps, and claims.
+
+### 8.4 Natural-language search
+
+| Method | Path | Input | Output |
+|---|---|---|---|
+| `POST` | `/api/nlp-search` | `{ query: string }` | Parsed `NlpSearchParams` or `422` |
+
+The request is validated with Zod, sent to Ollama `/api/chat` with `format: json`, and parsed into the shared search contract. The UI currently renders deterministic mock flight offers from those extracted parameters.
+
+### 8.5 Billing and card benefits
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/api/billing/subscribe` | Create Stripe subscription checkout session |
+| `POST` | `/api/billing/webhook` | Synchronize subscription create/update events |
+| `POST` | `/api/cards/detect-benefits` | Match a six-digit BIN against 4/5/6-digit prefixes |
+
+BIN matching prefers the longest prefix and returns delay, cancellation, baggage, and auto-file benefit fields.
+
+### 8.6 Error behavior
+
+- Zod validation errors use Fastify's error path unless handled locally.
+- Dashboard database errors return `500` with a compact message.
+- NLP provider or JSON failures return `422`.
+- Invalid Stripe signatures return `400`.
+- The agent demo returns `ok: false` only when its run status is `failed`.
+
+---
+
+## 9. Web application
+
+### 9.1 Route map
+
+```mermaid
+flowchart LR
+    Root["/ Public landing"]
+    Agent["/agent Public agent console"]
+    SignIn["/sign-in Public"]
+    SignUp["/sign-up Public"]
+    Dashboard["/dashboard Protected"]
+
+    Root --> Agent
+    Root --> SignIn
+    Root --> SignUp
+    SignIn --> Dashboard
+    Agent -->|demo REST call| AgentAPI["/api/agent/demo"]
+    Dashboard --> DashboardAPI["/api/dashboard endpoints"]
+    Dashboard --> NLPAPI["/api/nlp-search"]
+    Dashboard --> Webhook["/webhooks/flightaware"]
+```
+
+### 9.2 Agent console
+
+The agent console is intentionally independent of Clerk so it remains usable in a local, offline demonstration. It provides:
+
+- operational header and Temporal UI link;
+- runtime state, planner, tool-call count, and safety-budget metrics;
+- disrupted route and linked-reservation context;
+- traveler authority toggle;
+- live grouped decision timeline;
+- completed and approval-required states;
+- responsive desktop and mobile layouts.
+
+The console calls the local-safe demo API. It does not start a Temporal workflow.
+
+### 9.3 Dashboard
+
+The protected dashboard contains three tabs:
+
+1. **Disruptions** — active recovery cards and step progress.
+2. **Claims & Payouts** — regulatory and card claims.
+3. **Gemma AI search** — natural-language parsing plus mock offers.
+
+It polls statistics, recoveries, and claims every four seconds. The Zustand recovery store exists for event-driven step updates but is not currently wired into the page.
+
+### 9.4 Authentication boundary
+
+Public routes are `/`, `/agent`, `/sign-in`, and `/sign-up`. Clerk middleware protects all other matched application routes. Clerk providers are scoped to the dashboard and authentication pages so public pages do not wait for the external identity script to hydrate.
+
+---
+
+## 10. Temporal worker and activities
+
+### 10.1 Worker configuration
+
+| Setting | Value |
+|---|---|
+| Task queue | `floyage-recovery` |
+| Maximum concurrent activity executions | `10` |
+| Activity start-to-close timeout | `5 minutes` |
+| Maximum attempts | `3` |
+| Initial retry interval | `5 seconds` |
+| Backoff coefficient | `2` |
+| Maximum retry interval | `30 seconds` |
+
+### 10.2 Replay boundary
+
+The workflow may execute only deterministic logic. Database access, current time, provider calls, and other non-deterministic operations belong in activities.
+
+```mermaid
+flowchart LR
+    subgraph Workflow[Deterministic workflow sandbox]
+        Loop[runRecoveryAgent]
+        Planner[PolicyRecoveryPlanner]
+        Memory[AgentState]
+    end
+
+    subgraph Activities[Non-deterministic activities]
+        Context[loadRecoveryAgentContext]
+        Execute[executeRecoveryAgentTool]
+        Complete[completeRecoveryAgentRun]
+    end
+
+    Loop --> Planner
+    Planner --> Memory
+    Loop --> Context
+    Loop --> Execute
+    Loop --> Complete
+    Activities --> DB[(PostgreSQL)]
+    Activities --> External[External providers]
+```
+
+### 10.3 Generic activity adapter
+
+`executeRecoveryAgentTool` creates a `RecoveryStep` before dispatch. On success it persists the observation data and marks the step `success` or `failed`. On exception it records the error and rethrows so Temporal can retry the activity.
+
+### 10.4 Provider activity maturity
+
+| Activity | Database lifecycle | Domain calculation | External provider |
+|---|---|---|---|
+| Context loading | Implemented | Implemented | Not required |
+| Search/rank alternatives | Step persisted | Deterministic placeholder | Stub |
+| Rebook flight | Step persisted | Placeholder result | Duffel call stubbed |
+| Car update | Step persisted | Placeholder result | Provider stubbed |
+| Hotel notification | Step persisted | Placeholder result | Provider stubbed |
+| Contact notification | Step persisted | Placeholder result | Twilio call stubbed |
+| EU261 assessment | Step persisted | Implemented | Not required |
+| EU261 filing | Step persisted | Placeholder result | Filing provider stubbed |
+| Card claim filing | Step persisted | Placeholder result | Issuer/provider stubbed |
+
+Stub activities currently return `status: stub` and are treated as non-failed observations. They prove orchestration and persistence, not real provider completion.
+
+---
+
+## 11. Data architecture
+
+### 11.1 Entity relationship diagram
 
 ```mermaid
 erDiagram
-    User ||--o| UserPreferences : "has"
-    User ||--o{ Booking : "makes"
-    User ||--o{ Claim : "claims"
-    User ||--o{ RecoveryRun : "monitors"
-    User ||--o| Subscription : "subscribes"
-    User ||--o{ UserCard : "registers"
-
-    UserCard }|--|| BinBenefit : "derives"
-
-    Booking ||--o{ Disruption : "experiences"
-    Booking ||--o{ Claim : "references"
-
-    Disruption ||--o{ RecoveryRun : "spawns"
-    RecoveryRun ||--o{ RecoveryStep : "executes"
+    User ||--o| UserPreferences : has
+    User ||--o{ Contact : owns
+    User ||--o{ Booking : owns
+    User ||--o{ Claim : files
+    User ||--o{ RecoveryRun : owns
+    User ||--o| Subscription : has
+    User ||--o{ UserCard : stores
+    BinBenefit ||--o{ UserCard : describes
+    Booking ||--o{ Disruption : experiences
+    Booking ||--o{ Claim : supports
+    Disruption ||--o{ RecoveryRun : triggers
+    RecoveryRun ||--o{ RecoveryStep : contains
 
     User {
         string id PK
-        string clerkId UNIQUE
-        string email UNIQUE
+        string clerkId UK
+        string email UK
         string name
         string phone
-        datetime createdAt
     }
-
     UserPreferences {
         string id PK
         string userId FK
         string seatPreference
+        string homeAirport
         string cabinClass
         boolean autoRecoverEnabled
         boolean autoFileEU261
         boolean autoFileCardClaim
     }
-
     Booking {
         string id PK
         string userId FK
         string pnr
-        string airline
         string flightNum
         string depAirport
         string arrAirport
         datetime depTime
         datetime arrTime
         string status
+        json rawGdsData
     }
-
     Disruption {
         string id PK
         string bookingId FK
@@ -155,16 +714,14 @@ erDiagram
         int delayMinutes
         datetime detectedAt
     }
-
     RecoveryRun {
         string id PK
         string disruptionId FK
         string userId FK
         string status
+        string temporalWorkflowId UK
         int valueRecoveredCents
-        string temporalWorkflowId
     }
-
     RecoveryStep {
         string id PK
         string runId FK
@@ -173,149 +730,457 @@ erDiagram
         json result
         string errorMsg
     }
-
     Claim {
         string id PK
         string userId FK
         string bookingId FK
         string type
         int amountCents
+        string currency
         string status
     }
 ```
 
----
+### 11.2 Model responsibilities
 
-## 4. System Call Flows (Sequence Diagrams)
+| Model | Responsibility |
+|---|---|
+| `User` | Identity anchor and owner for bookings, runs, claims, cards, contacts, preferences |
+| `UserPreferences` | Travel defaults and agent authorization flags |
+| `Contact` | Opted-in notification targets |
+| `Booking` | Passenger itinerary, route, source, status, and optional raw GDS metadata |
+| `Disruption` | Material event attached to a booking |
+| `RecoveryRun` | One agent/workflow attempt for a disruption |
+| `RecoveryStep` | Persisted tool execution and observation |
+| `Claim` | Regulatory, insurance, baggage, or card claim |
+| `UserCard` | Stored BIN metadata, last four digits, and benefit relationship |
+| `BinBenefit` | Benefit rules indexed by card prefix |
+| `Subscription` | Stripe subscription state |
 
-### 4.1 Disruption Webhook & Recovery Execution Flow
-
-The sequence starts when a flight is cancelled or significantly delayed, prompting FlightAware to notify the Floyage system.
+### 11.3 Lifecycle state model
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    participant FA as FlightAware / GDS
-    participant API as Fastify API Server
-    participant DB as Postgres DB
-    participant TC as Temporal Client
-    participant TW as Temporal Worker (Orchestrator)
-    participant EA as External APIs (Duffel/Twilio)
+stateDiagram-v2
+    state Booking {
+        [*] --> confirmed
+        confirmed --> disrupted
+        disrupted --> rebooked
+        disrupted --> cancelled
+        rebooked --> completed
+    }
 
-    FA->>API: POST /webhooks/flightaware { cancelled: Flight AA100 }
-    API->>DB: Query confirmed passenger bookings for AA100
-    DB-->>API: List of affected bookings & users
-    
-    loop Each Booking
-        API->>DB: Create Disruption Record & Update Booking Status ("disrupted")
-        API->>TC: triggerRecovery({ disruptionId, bookingId, userId })
-        TC->>TW: Start Workflow: recoveryWorkflow (recovery-run-id)
-        TW->>DB: Create RecoveryRun & initialize RecoverySteps (Pending)
-        
-        Note over TW, EA: Saga Phase 1: Sequential Rebooking
-        TW->>DB: Update 'rebook_flight' step status (Running)
-        TW->>EA: Call Duffel API (Search alternative flights & book order)
-        EA-->>TW: Return Rebooked flight details (New Flight: AA104)
-        TW->>DB: Save rebooked details & update step status (Success)
+    state RecoveryRun {
+        [*] --> pending
+        pending --> running
+        running --> completed
+        running --> partial
+        running --> failed
+    }
 
-        Note over TW, EA: Saga Phase 2: Parallel Alerting
-        par Hotel & Car Alerting
-            TW->>DB: Update 'notify_hotel' step status (Running)
-            TW->>EA: Call hotel notifier stub
-        and Car rental Alerting
-            TW->>DB: Update 'update_car_rental' step status (Running)
-            TW->>EA: Call car rental notifier stub
-        and User / Contacts Notifications
-            TW->>DB: Update 'notify_contacts' step status (Running)
-            TW->>EA: Call Twilio SMS Gateway (Send alert to traveler)
+    state RecoveryStep {
+        [*] --> pending
+        pending --> running
+        running --> success
+        running --> failed
+        pending --> skipped
+    }
+```
+
+### 11.4 Indexes and deletion
+
+- `Booking(flightNum, depTime)` supports disruption-to-booking matching.
+- `Booking(userId)` supports user dashboards.
+- Most child relations cascade on parent deletion.
+- `temporalWorkflowId` is unique for workflow correlation.
+- The Prisma client is cached on `globalThis` outside production to avoid development hot-reload connection churn.
+
+---
+
+## 12. EU261 and UK261 engine
+
+### 12.1 Assessment flow
+
+```mermaid
+flowchart TD
+    Flight[Flight facts] --> Jurisdiction{"Covered departure or covered carrier and arrival?"}
+    Jurisdiction -- No --> None[Not eligible: no jurisdiction]
+    Jurisdiction -- Yes --> Severity{"Cancelled or arrival delay at least 180 minutes?"}
+    Severity -- No --> Threshold[Not eligible: threshold]
+    Severity -- Yes --> Extraordinary{"Extraordinary circumstances?"}
+    Extraordinary -- Yes --> Denied[Not eligible: extraordinary circumstances]
+    Extraordinary -- No --> Distance[Calculate haversine distance]
+    Distance --> Band{"Distance band"}
+    Band -->|up to 1500 km| EUR250[EUR 250]
+    Band -->|1501 to 3500 km| EUR400[EUR 400]
+    Band -->|over 3500 km| EUR600[EUR 600]
+    EUR600 --> IntraEU{"Both airports in EU?"}
+    IntraEU -- Yes --> Cap[Cap at EUR 400]
+    IntraEU -- No --> Eligible[Eligible]
+    EUR250 --> Eligible
+    EUR400 --> Eligible
+    Cap --> Eligible
+```
+
+### 12.2 Rules encoded
+
+- EU departures are covered.
+- EU-carrier arrivals into the EU are covered.
+- UK departures and covered-carrier arrivals are evaluated under UK261.
+- Cancellation or a delay of at least 180 minutes is required.
+- If actual and scheduled arrival times are present, arrival delay is authoritative.
+- Haversine distance determines compensation bands.
+- Intra-EU routes over 1,500 km are capped at EUR 400.
+
+### 12.3 Extraordinary-circumstance classification
+
+Recognized extraordinary signals include ATC, flow management, strikes, security events, bird strikes, airport or severe-weather closures, volcanic ash, political unrest, and pandemics. Technical, maintenance, operational, crew, and late-aircraft causes are explicitly not treated as extraordinary by the keyword rules.
+
+This is deterministic eligibility guidance, not a substitute for legal review. Production filing should retain source evidence and rule-version metadata.
+
+---
+
+## 13. Authentication, authorization, and safety
+
+### 13.1 Current controls
+
+- Clerk protects non-public Next.js routes.
+- Helmet installs baseline HTTP response headers on the API.
+- API CORS is restricted to configured and local web origins.
+- Zod validates NLP, billing subscription, and BIN lookup bodies.
+- Stripe webhook signatures are checked before subscription synchronization.
+- Agent authorization flags are loaded into planner context.
+- The agent console uses a sandbox executor and cannot perform real provider actions.
+
+### 13.2 Trust boundaries
+
+```mermaid
+flowchart LR
+    Internet[Untrusted internet]
+    Browser[Browser trust boundary]
+    API[API trust boundary]
+    Workflow[Temporal trust boundary]
+    Provider[Provider trust boundary]
+    Data[(Sensitive traveler data)]
+
+    Internet --> Browser
+    Internet --> API
+    Browser --> API
+    API --> Workflow
+    Workflow --> Provider
+    API --> Data
+    Workflow --> Data
+```
+
+### 13.3 Required production hardening
+
+1. Apply API-side Clerk token verification and derive user identity from the token, not `clerkId` query input.
+2. Verify FlightAware webhook authenticity and add replay protection.
+3. Configure Fastify raw-body handling before relying on Stripe signature verification.
+4. Validate the complete FlightAware and agent-demo payloads with Zod.
+5. Encrypt sensitive loyalty, contact, PNR, and card metadata at rest.
+6. Redact PII from logs, workflow histories, traces, and provider errors.
+7. Require explicit approval tokens for side effects that exceed traveler policy.
+8. Add idempotency keys to all provider bookings, notifications, and filings.
+9. Separate operator simulation routes from production ingress.
+
+---
+
+## 14. Failure handling and durability
+
+### 14.1 Failure layers
+
+| Layer | Failure behavior |
+|---|---|
+| Web UI | Displays request error; state remains local and rerunnable |
+| Fastify | Returns route-specific status; logs request and response metadata |
+| Webhook fan-out | Uses `Promise.allSettled` so one booking does not block others |
+| Temporal workflow | Replays durable history after worker restart |
+| Temporal activity | Retries up to three times with exponential backoff |
+| Agent tool | Exception becomes a failed observation after activity retry behavior |
+| Agent planner | Converts failed search into partial escalation; terminal summary reflects failed tools |
+| Database step | Records running, success, failed, result, and error details |
+
+### 14.2 Idempotency considerations
+
+Temporal workflow IDs prevent starting two workflows with the same disruption ID, but database records are created before workflow start. A repeated webhook can still create a second disruption and recovery run. Production intake should persist provider event IDs under a unique constraint and make creation plus workflow start transactional through an outbox or a reconciliation job.
+
+### 14.3 Recovery status mapping
+
+| Agent result | RecoveryRun status |
+|---|---|
+| `completed` | `completed` |
+| `failed` | `failed` |
+| `needs_approval` | `partial` |
+| `partial` | `partial` |
+
+---
+
+## 15. Deployment topology
+
+### 15.1 Local deployment
+
+```mermaid
+flowchart TB
+    subgraph Host[Developer host]
+        Web["Next.js process<br/>3000 or 3002"]
+        API["Fastify process<br/>3001"]
+        Worker[Temporal worker process]
+        Ollama["Optional Ollama<br/>11434"]
+
+        subgraph Docker[Docker Compose]
+            PG[("PostgreSQL<br/>5432")]
+            TS["Temporal server<br/>7233"]
+            TUI["Temporal UI<br/>8080"]
         end
-        EA-->>TW: Confirm actions completed
-        TW->>DB: Update respective step status (Success)
-
-        Note over TW, EA: Saga Phase 3: Payout Filing (EU261 / Insurance)
-        par EU261 Filing
-            TW->>DB: Update 'file_eu261' step status (Running)
-            TW->>EA: Lodge claims via EU261 package
-        and Card Insurance Benefits
-            TW->>DB: Update 'file_card_claim' step status (Running)
-            TW->>EA: File claim with issuer credit card network
-        end
-        EA-->>TW: Return claim filing reference IDs
-        TW->>DB: Update claim steps (Success/Completed)
-        
-        TW->>DB: Update RecoveryRun status (Completed)
     end
-    API-->>FA: Return 200 OK (Processed disruption events)
+
+    Web --> API
+    API --> PG
+    API --> TS
+    Worker --> TS
+    Worker --> PG
+    TUI --> TS
+    API --> Ollama
 ```
 
-### 4.2 NLP Travel Search Call Flow
+Docker Compose starts only PostgreSQL, Temporal, and Temporal UI. The web, API, worker, and optional Ollama processes run separately.
 
-This sequence demonstrates how a natural language request is resolved into parsed parameters and real-time flight deals.
+### 15.2 Startup order
+
+1. `npm install`
+2. Copy and configure application environment files.
+3. `docker compose up -d`
+4. `npm run db:generate`
+5. `npm run db:push`
+6. Start API, worker, and web processes with `npm run dev`, or start each workspace independently.
+7. Optionally start Ollama with the configured Gemma model.
+8. Run `npm run smoke-test`.
+
+### 15.3 Production target topology
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    participant Client as Next.js Web App
-    participant API as Fastify API Server
-    participant Ollama as Local Ollama (Gemma)
-    
-    Client->>API: POST /api/nlp-search { query: "Next Friday JFK to LAX for 2 business" }
-    API->>Ollama: POST /api/chat { model: gemma4:12b, query }
-    Note over Ollama: Parses relative dates &<br/>extracts IATA tags
-    Ollama-->>API: Return JSON parameters
-    API-->>Client: Send { ok: true, params }
-    Note over Client: Client renders Search Ticket &<br/>Expedia-style Mock Flight Deals
+flowchart TB
+    CDN[CDN and edge security] --> WebFleet[Stateless Next.js fleet]
+    WebFleet --> APIGW[API gateway and auth]
+    APIGW --> APIFleet[Stateless Fastify fleet]
+    APIFleet --> DB[(Managed PostgreSQL primary and replicas)]
+    APIFleet --> EventBus[Durable webhook ingress or outbox]
+    EventBus --> TemporalCloud[Temporal cluster or cloud]
+    TemporalCloud --> WorkerFleet[Autoscaled worker fleet]
+    WorkerFleet --> DB
+    WorkerFleet --> Providers[Rate-limited provider adapters]
+    APIFleet --> Cache[(Redis cache)]
+    WebFleet --> Realtime[Realtime event gateway]
+    WorkerFleet --> Realtime
+    Logs[Central logs, metrics, and traces]
+    APIFleet --> Logs
+    WorkerFleet --> Logs
 ```
 
 ---
 
-## 5. Architectural Recommendations & Alternatives
+## 16. Configuration
 
-As a Principal Software Engineer, I suggest the following refinements to scale the current architecture from a prototype to a global, production-grade flight recovery system.
+### 16.1 Core variables
 
-### 5.1 Orchestration vs. Choreography
-* **Current Choice**: Temporal Orchestration. This is **excellent** and highly recommended. Disruptions contain complex, multi-phase Sagas (e.g., flight booking must occur before notifying hotel/car; claiming EU261 compensation takes 60+ days). Choreography (event-driven message passing without a central director) would cause debugging nightmares for long-term claims.
-* **Alternative/Enhancement**: Implement a hybrid system where **high-frequency alerts** (e.g., streaming webhook intake and logging) are routed through **Google Cloud Pub/Sub** or **Kafka** to handle massive burst traffic, and then handed off to Temporal to orchestrate the actual transactional recovery.
+| Variable | Consumer | Purpose |
+|---|---|---|
+| `DATABASE_URL` | API, worker, Prisma | PostgreSQL connection |
+| `WEB_URL` | API | CORS and Stripe redirect origin |
+| `PORT` | API | Fastify port, default `3001` |
+| `NEXT_PUBLIC_API_URL` | Web | API base URL, default `http://localhost:3001` |
+| `TEMPORAL_ADDRESS` | API, worker | Temporal endpoint, default `localhost:7233` |
+| `TEMPORAL_NAMESPACE` | API | Temporal namespace, default `default` |
+| `CLERK_SECRET_KEY` | API or auth environment | Server identity configuration |
+| `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | Web | Clerk browser configuration |
 
-### 5.2 NLP Parsing Scalability
-* **Current Choice**: Local Gemma via Ollama. 
-* **Tradeoff**: Ollama running locally is a single point of failure (SPOF) and lacks concurrent execution scaling. LLM latency can take 5+ seconds.
-* **Alternative**: Migrate to **Google Cloud Vertex AI (Gemini Flash)**. 
-  - *Gemini Flash* provides sub-second latency, structured JSON schema enforcement, and cost-effective API pricing.
-  - *Caching*: Implement **Redis Semantic Caching** for query strings. If a user types "flights from JFK to LHR next monday" multiple times, the parsed coordinates can be served directly from memory in <5ms without querying the LLM again.
+### 16.2 Optional integrations
 
-### 5.3 Resilient External Integration (Circuit Breakers & Retries)
-* **Current Choice**: Basic stubs.
-* **Risk**: Disruptions happen during severe weather, causing flight APIs (Duffel) and notifications (Twilio) to experience peak demand, timeouts, or complete outages.
-* **Alternative**:
-  - Configure **Temporal Activity Rate Limits** to prevent exceeding Duffel/Twilio rate limits.
-  - Wrap external API clients inside **Circuit Breakers** (using libraries like `opossum` or Envoy Gateway proxies) to fail-fast when third-party servers degrade, allowing the worker pool to focus on internal recovery processes and retry the failing external tasks later.
+| Variable | Integration |
+|---|---|
+| `OLLAMA_URL`, `OLLAMA_MODEL` | Local natural-language parser |
+| `FLIGHTAWARE_API_KEY` | Flight status provider |
+| `DUFFEL_API_KEY` | Flight search and rebooking |
+| `TWILIO_SID`, `TWILIO_TOKEN` | SMS and WhatsApp |
+| `STRIPE_SECRET_KEY` | Stripe API |
+| `STRIPE_WEBHOOK_SECRET` | Stripe webhook validation |
+| `STRIPE_PRICE_CONSUMER`, `STRIPE_PRICE_TEAM`, `STRIPE_PRICE_ENTERPRISE` | Subscription plans |
+| `PUSHER_APP_ID`, `PUSHER_KEY`, `PUSHER_SECRET`, `PUSHER_CLUSTER` | Realtime recovery updates |
+| `GOOGLE_MAPS_KEY`, `SENDGRID_API_KEY` | Planned mapping and email integrations |
 
-### 5.4 Database & Cache Layer Redesign
-* **Current Choice**: Single-instance PostgreSQL.
-* **Risk**: Booking tables grow rapidly (hundreds of millions of historical passenger segments). Webhook performance will degrade if it scans large indexes synchronously on Postgres.
-* **Alternative**: 
-  - Add **Redis** as a caching layer for active passenger flights.
-  - Scale database storage using **Google Cloud Spanner** or **CockroachDB**. Spanner provides globally distributed consistency (vital for ticketing operations) and scales horizontally to millions of transactions per second.
-  - Archive completed recovery runs and claim logs to a cold-storage document store (Bigtable / Firestore) once they are older than 90 days.
-# Agent runtime
+Secrets must not use placeholder values outside local development.
 
-The Temporal recovery workflow hosts a bounded observe-decide-act loop. Domain context is loaded through an activity, planning remains pure and replay-safe, and every selected tool is executed through a retryable activity. The shared `@floyage/agent` package owns the planner contract, working-memory schema, tool names, trace events, duplicate-side-effect guard, and turn budget.
+---
 
-```text
-FlightAware event -> RecoveryRun -> Temporal workflow
-                                      |
-                                      v
-                              load live context
-                                      |
-                          +-----------v-----------+
-                          | observe -> decide     |
-                          |    ^          |       |
-                          |    |          v       |
-                          | tool result <- act    |
-                          +-----------+-----------+
-                                      |
-                         complete / approval / partial
+## 17. Observability
+
+### 17.1 Existing signals
+
+- Fastify structured request logs and response timing.
+- Worker startup and Temporal SDK state logs.
+- Workflow logs for each `agent.thought`, `agent.action`, `agent.observation`, and completion.
+- Temporal workflow history and UI.
+- Recovery runs and steps persisted in PostgreSQL.
+- Agent demo trace returned to the browser.
+
+### 17.2 Correlation keys
+
+Every production log and trace should include:
+
+- `userId` only when appropriately redacted;
+- `bookingId`;
+- `disruptionId`;
+- `runId`;
+- `temporalWorkflowId`;
+- agent `turn`;
+- agent `tool`;
+- external provider request or idempotency ID.
+
+### 17.3 Recommended metrics
+
+| Metric | Type |
+|---|---|
+| Webhook events accepted, skipped, matched, and failed | Counter |
+| Recovery runs by terminal status | Counter |
+| Agent turns per run | Histogram |
+| Tool success, failure, and retry count | Counter |
+| Time to replacement offer and completed rebooking | Histogram |
+| Approval-required rate | Gauge/counter |
+| Provider latency and rate-limit response | Histogram/counter |
+| EU261 eligibility and filing conversion | Counter |
+| Temporal task-queue backlog and schedule-to-start latency | Gauge/histogram |
+
+---
+
+## 18. Testing and validation
+
+### 18.1 Current automated tests
+
+`packages/agent/src/agent.test.ts` verifies:
+
+1. a cancelled itinerary is inspected, searched, ranked, and rebooked; linked actions execute; an ineligible EU261 claim is skipped; and the card path runs;
+2. disabling `autoRecover` stops after ranking with `needs_approval` and never invokes `rebook_flight`.
+
+### 18.2 Build validation
+
+`npm run build` uses Turborepo to compile the agent package, API, worker, and Next.js application. Next.js also performs lint and TypeScript validation during its production build.
+
+### 18.3 Recommended test pyramid
+
+```mermaid
+flowchart TB
+    E2E["Small E2E suite<br/>webhook through Temporal and UI"]
+    Integration["Integration tests<br/>Postgres, Temporal test server, provider adapters"]
+    Contract["Contract tests<br/>webhooks and provider payloads"]
+    Unit["Large unit suite<br/>planner, policies, EU261, validation"]
+
+    Unit --> Contract --> Integration --> E2E
 ```
 
-The API demo uses the same loop and planner with sandbox tool adapters, which makes the architecture testable without external booking, messaging, or claims credentials.
+Priority additions:
+
+- planner paths for delays, diversions, missing linked services, failed tools, and turn exhaustion;
+- EU261 jurisdiction, distance-band, and extraordinary-circumstance tables;
+- Temporal workflow replay tests;
+- webhook idempotency and partial fan-out tests;
+- API authentication and payload validation tests;
+- Playwright coverage for completed and approval-required console states.
+
+---
+
+## 19. Known limitations
+
+1. Provider activities are stubs and mark demonstration work successful without external confirmation.
+2. Search and ranking in the worker use placeholder inventory; only the API demo returns rich mock offers.
+3. The API does not currently enforce Clerk authentication or user ownership.
+4. Flight webhook signatures and provider event idempotency are not implemented.
+5. The Stripe webhook expects `rawBody`, but raw-body registration is not shown in the API bootstrap.
+6. Dashboard identity is accepted through a query parameter and falls back to demo data.
+7. The dashboard simulator seeds its main booking as `disrupted`, while the webhook matcher requires `confirmed`; this can prevent the seeded booking from matching the simulated webhook.
+8. Pusher publishing exists as a helper but is not connected to worker step events; the dashboard polls instead.
+9. Agent working memory is durable in Temporal history and step records, but the complete trace is not stored as a dedicated database document.
+10. There is no compensation action for a successful EU261 assessment when auto-file authority is false beyond simply skipping filing.
+11. No cancellation compensation or rollback is implemented for partially completed provider side effects.
+12. Docker Compose uses one PostgreSQL instance for both Floyage and Temporal in local development.
+13. The shared `RecoveryStepType` union still lists only the original six activity names, while the database and agent runtime now also emit inspect, search, rank, and assessment steps.
+
+---
+
+## 20. Production evolution
+
+### Phase 1: correctness and security
+
+- implement provider webhook validation and event idempotency;
+- enforce API authentication and resource ownership;
+- replace search, booking, messaging, and filing stubs with sandbox provider adapters;
+- add provider idempotency keys and reconciliation jobs;
+- configure raw-body handling for Stripe;
+- version policy and EU261 rule evaluations.
+
+### Phase 2: operational resilience
+
+- use an outbox between database writes and workflow starts;
+- introduce rate limits, circuit breakers, and provider-specific worker queues;
+- publish step updates over Pusher or another realtime channel;
+- add OpenTelemetry traces, dashboards, alerts, and SLOs;
+- add human approval signals to resume waiting Temporal workflows.
+
+### Phase 3: scale and intelligence
+
+- partition active and historical bookings;
+- cache active-flight-to-booking indexes;
+- archive old workflow and claim evidence;
+- add a constrained model planner as an optional decision provider;
+- evaluate multiple recovery objectives such as earliest arrival, total trip cost, accessibility, and traveler loyalty;
+- use simulation and offline traces to evaluate policy changes before rollout.
+
+### Target recovery control loop
+
+```mermaid
+flowchart LR
+    Event[Verified disruption event] --> Context[Assemble trusted context]
+    Context --> Policy[Evaluate hard policy]
+    Policy --> Plan[Planner proposes action]
+    Plan --> Validate[Schema, authority, budget, and risk validation]
+    Validate -->|approved| Execute[Idempotent provider tool]
+    Validate -->|human required| Human[Approval signal]
+    Human --> Execute
+    Execute --> Evidence[Persist result and evidence]
+    Evidence --> Replan{"Goal complete?"}
+    Replan -- No --> Plan
+    Replan -- Yes --> Close[Close run and notify traveler]
+```
+
+---
+
+## Appendix A: Local ports
+
+| Service | Port |
+|---|---:|
+| Next.js web | `3000` by default; `3002` in production preview examples |
+| Fastify API | `3001` |
+| PostgreSQL | `5432` |
+| Temporal server | `7233` |
+| Temporal UI | `8080` |
+| Ollama | `11434` |
+
+## Appendix B: Primary commands
+
+```bash
+npm install
+docker compose up -d
+npm run db:generate
+npm run db:push
+npm run dev
+npm run build
+npm run test --workspace=@floyage/agent
+npm run smoke-test
+```
+
+## Appendix C: Product screenshots
+
+- `docs/dashboard_disruption.png`
+- `docs/dashboard_claims.png`
+- `docs/dashboard_nlp_search.png`
+- `docs/agent_recovery_overview.png`
+- `docs/agent_recovery_completed.png`

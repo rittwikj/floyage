@@ -2,6 +2,8 @@
 
 Trip disruption recovery platform. Detects flight cancellations and automatically handles rebooking, hotel/car updates, contact notifications, EU261 claims, and card insurance claims.
 
+For the complete component reference, data model, API catalog, agent design, deployment topology, security boundaries, and Mermaid architecture diagrams, see [docs/system_design.md](docs/system_design.md).
+
 ## Architecture
 
 ```
